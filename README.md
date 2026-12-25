@@ -38,7 +38,8 @@ buffers the coded frames and feeds the TV's hardware player.
 const media = MseEmss.attach(document.getElementById("player"));
 ```
 
-Nothing else. No dependency, no configuration, no option required.
+Nothing else. No dependency, no configuration, no option required. Full API — options,
+events, `isTypeSupported`: [doc/mse-emss.md](doc/mse-emss.md).
 
 ## What you get
 
