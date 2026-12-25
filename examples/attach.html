@@ -1,0 +1,29 @@
+<!doctype html>
+<!-- attach(video): your own player drives the MSE API.
+     Replace the fetch() below with your player's segment loader
+     (dash.js, hls.js, shaka-player, a custom fMP4/WebM/TS loader...). -->
+<html>
+<head><meta charset="utf-8"><title>mse-emss — attach()</title></head>
+<body>
+<video id="player" muted playsinline controls></video>
+<script src="../dist/mse-emss.js"></script>
+<script>
+const video = document.getElementById("player");
+const media = MseEmss.attach(video);                    // the only TV-specific call
+
+media.addEventListener("sourceopen", () => {
+  const sb = media.addSourceBuffer('video/mp4; codecs="av01.0.12M.08"');
+  let queue = [];
+  const pump = async () => {
+    if (sb.updating || !queue.length) return;
+    sb.appendBuffer(await queue.shift());
+  };
+  sb.addEventListener("updateend", pump);
+
+  // your bytes: init segment, then media segments
+  fetch("init.mp4").then(r => r.arrayBuffer()).then(b => { queue.push(b); pump(); });
+  fetch("segment.m4s").then(r => r.arrayBuffer()).then(b => { queue.push(b); pump(); });
+});
+</script>
+</body>
+</html>

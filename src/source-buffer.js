@@ -1,0 +1,623 @@
+// mse-emss/src/source-buffer.js — the MSE SourceBuffer façade over one EMSS track.
+//
+// One instance per codec (video, audio): it takes the application's container
+// bytes exactly as it would push them to a native SourceBuffer, demuxes them,
+// stores coded frames in an EmssFrameBuffer, and drives one EmssTrackReader that
+// feeds the EMSS track at the pace of the playback clock.
+//
+// MSE surface reproduced: appendBuffer / abort / remove / changeType,
+// timestampOffset, appendWindowStart/End, mode, updating, buffered, events
+// "update"/"updateend". Capacity rule (§5.5.4): evict what was already played,
+// then throw a synchronous QuotaExceededError.
+
+import { Ev } from "./events.js";
+import { EmssFrameBuffer } from "./buffer.js";
+import { EmssTrackReader } from "./reader.js";
+import { probe, createDemux } from "./demux/mediademux.js";
+import { parseInit, parseSegment, avcCToAnnexB, avccToAnnexB } from "./demux/mp4demux.js";
+import { isTypeSupported } from "./capabilities.js";
+import { numOf, keepBehindOf, keepAheadOf, quotaOf } from "./options.js";
+
+const r2 = (x) => Math.round((+x || 0) * 100) / 100;
+const errstr = (e) => String((e && e.message) || e).slice(0, 160);
+function cat(a, b) {
+  if (!a || !a.length) return b;
+  if (!b || !b.length) return a;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0); out.set(b, a.length);
+  return out;
+}
+function u32(b, o) { return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
+function fourcc(b, o) { return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]); }
+function hexs(u8, n) {
+  let s = "";
+  for (let i = 0; i < n && i < u8.length; i++) s += ("0" + u8[i].toString(16)).slice(-2);
+  return s;
+}
+function codecOf(mime) {
+  const m = /codecs\s*=\s*"?([^";]+)"?/i.exec(mime || "");
+  return m ? m[1] : "";
+}
+function demuxOf(ms) {
+  if (ms._demux) return ms._demux;
+  const d = ms.opt && ms.opt.demux;
+  ms._demux = d || { probe, createDemux, parseInit, parseSegment, avcCToAnnexB, avccToAnnexB };
+  return ms._demux;
+}
+/* Reader events that also count as anomalies (kept in the source counters). */
+const READER_ANOM = {
+  "append-full": 1, "append-stale": 1, "append-needs_key_frame": 1, "append-failed": 1,
+  "append-error": 1, "pump-error": 1, "end-of-track-error": 1, "track-add-error": 1,
+  "validate-video-error": 1, "no-audio-track": 1, "full-stuck": 1, "seek-wait": 1
+};
+export class MseEmssSourceBuffer extends Ev {
+  constructor(ms, mime) {
+    super();
+    this._ms = ms;
+    this._mime = mime;
+    this._kind = /^audio\//i.test(mime) ? "a" : "v";
+    this._buf = new EmssFrameBuffer();   // coded frames (see buffer.js)
+    this._reader = null;                 // EmssTrackReader (see reader.js)
+    this._in = new Uint8Array(0);        // bytes waiting for a complete box
+    this._moof = null;                   // moof waiting for its mdat
+    this._chain = Promise.resolve();
+    this._updating = false;
+    this._pending = 0;                   // appends queued
+    this._info = null;
+    this._timescale = 0;
+    this._epoch = 0;                     // bumped on every parser reset
+    this._apN = 0; this._abN = 0; this._rmN = 0; this._ueN = 0;
+    this._ended = false;
+    this._eot = false;
+    this._tsOff = 0;
+    this._mode = "segments";
+    this._segDbg = 0; this._apDbg = 0; this._bdDbg = 0;
+    this._mdatFed = 0; this._mpDbg = 0;  // partial mdat: samples already fed / trace count
+  }
+  _emit(o) { this._ms._emit(o); }
+  _anom(kind, o) { this._ms._anom(kind, o); }
+
+  /* MSE properties a player may write before an append. timestampOffset and the
+   * append window are really applied (when frames enter the buffer). */
+  get timestampOffset() { return this._tsOff; }
+  set timestampOffset(v) {
+    this._tsOff = +v;
+    this._emit({ ev: "timestamp-offset", k: this._kind, v: this._tsOff, ep: this._epoch });
+  }
+  get mode() { return this._mode; }
+  set mode(v) {
+    this._mode = String(v);
+    this._emit({ ev: "mode", k: this._kind, v: this._mode });
+  }
+  /* The player reads the append window and compares it before EVERY append:
+   * without these two properties it believes it must rewrite them every time. */
+  get appendWindowStart() {
+    this._aws = (this._aws | 0) + 1;
+    return this._awS === undefined ? 0 : this._awS;
+  }
+  set appendWindowStart(v) {
+    this._awS = +v;
+    this._emit({ ev: "append-window", k: this._kind, a: this._awS, b: this._awE });
+  }
+  get appendWindowEnd() { return this._awE === undefined ? Infinity : this._awE; }
+  set appendWindowEnd(v) {
+    this._awE = +v;
+    this._emit({ ev: "append-window", k: this._kind, a: this._awS, b: this._awE });
+  }
+  get updating() {
+    this._updR = (this._updR | 0) + 1;
+    return this._updating;
+  }
+  /* buffered = what our BUFFER can serve (MSE contract). Fallback: what the
+   * platform announces on the element, then empty. */
+  get buffered() {
+    this._bufR = (this._bufR | 0) + 1;
+    const rs = this._buf.ranges();
+    if (rs.length) {
+      return {
+        length: rs.length,
+        start(i) { return rs[i].start; },
+        end(i) { return rs[i].end; }
+      };
+    }
+    const v = this._ms._videoOf();
+    try { if (v && v.buffered && v.buffered.length) return v.buffered; } catch (e) {}
+    return { length: 0, start() { return 0; }, end() { return 0; } };
+  }
+  /* SourceBuffer capacity, at the entry of appendBuffer (MSE 2 §5.5.4 Prepare
+   * Append): evict first ("coded frame eviction algorithm"), then throw
+   * QuotaExceededError if there is still not enough room — the exception is
+   * SYNCHRONOUS and the append is not started (no update, no updateend), as in a
+   * browser. Eviction only touches what was already played (never ahead: the page
+   * does not refill what we drop). */
+  _quotaCheck(n) {
+    const opt = this._ms.opt;
+    const q = quotaOf(opt);
+    if (!(q > 0)) return;
+    const ct = this._ms._clock();
+    const kb = keepBehindOf(opt);
+    const used = () => this._buf.bytes + (this._in ? this._in.length : 0);
+    if (used() + n <= q) return;
+    if (kb > 0 && ct - kb > 0) { try { this._buf.evictBefore(ct - kb); } catch (e) {} }
+    if (used() + n <= q) return;
+    if (ct > 0) { try { this._buf.evictBefore(ct); } catch (e) {} }
+    const u = used();
+    if (u + n <= q) return;
+    this._qN = (this._qN | 0) + 1;
+    this._emit({ ev: "quota", k: this._kind, need: n, by: u, q: q, ct: r2(ct), ep: this._epoch, n: this._qN });
+    this._anom("quota", { k: this._kind, need: n, by: u, q: q, ct: ct });
+    const fmt = (b) => b >= 1048576 ? Math.round(b / 1048576) + " Mo" : Math.round(b / 1024) + " Ko";
+    throw new DOMException("Quota exceeded (" + fmt(u) + " / " + fmt(q) + ")", "QuotaExceededError");
+  }
+
+  appendBuffer(data) {
+    let u8;
+    if (data instanceof ArrayBuffer) u8 = new Uint8Array(data);
+    else if (data && data.buffer) u8 = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    else {
+      this._emit({ ev: "append-type-error", k: this._kind, t: Object.prototype.toString.call(data) });
+      throw new TypeError("appendBuffer: ArrayBuffer expected");
+    }
+    const self = this;
+    /* Re-append after endOfStream: the stream resumes (MSE contract — the state
+     * returns to 'open'), otherwise _ended/_eot block the rest. */
+    if (this._ended || this._eot) {
+      this._ended = false; this._eot = false;
+      if (this._ms && this._ms._state === "ended") { this._ms._state = "open"; this._ms._fire("sourceopen", {}); }
+      if (this._reader) this._reader.resume();
+      this._emit({ ev: "resume", k: this._kind });
+    }
+    /* Capacity (MSE §5.5.4): eviction then synchronous QuotaExceededError. Before
+     * `_updating`: if it throws, nothing was started (no update, no updateend). */
+    this._quotaCheck(u8.length);
+    /* MSE: appendBuffer while updating = InvalidStateError. But after a seek the
+     * player often chains abort() then appendBuffer before the previous chain
+     * returned: here we serialize through _chain instead of dropping bytes. */
+    if (!this._updating) { this._updating = true; this._fire("update", {}); }
+    this._apN = (this._apN | 0) + 1;
+    if (this._apDbg < 6 || this._apN % 40 === 0) {
+      this._apDbg++;
+      this._emit({ ev: "append", k: this._kind, n: u8.length, ep: this._epoch, pend: this._pending | 0, ap: this._apN });
+    }
+    const ep = this._epoch;
+    this._pending = (this._pending | 0) + 1;
+    this._chain = this._chain.then(() => {
+      /* Bytes appended BEFORE the reset (seek/abort) belong to the abandoned stream. */
+      if (self._epoch !== ep) return null;
+      return self._push(u8);
+    }).catch((e) => {
+      /* An error here (allocation, parsing) must NEVER kill the track: the
+       * abandoned bytes are dropped, `_in` and `_moof` emptied, and the resync of
+       * _pushMp4 finds the next box. Traced once per second. */
+      const inb = self._in ? self._in.length : 0, mo = !!self._moof;
+      try { self._in = new Uint8Array(0); self._moof = null; } catch (e2) {}
+      self._errN = (self._errN | 0) + 1;
+      const now = Date.now();
+      if (!self._errAt || now - self._errAt > 1000) {
+        self._emit({ ev: "push-error", k: self._kind, m: errstr(e), inb: inb, moof: mo, n: self._errN });
+        self._errAt = now; self._errN = 0;
+      }
+      self._anom("push-error", { k: self._kind, m: errstr(e), inb: inb });
+    }).then(() => {
+      self._pending = Math.max(0, (self._pending | 0) - 1);
+      if (self._pending) return;
+      self._updating = false;
+      if (!self._ended) { self._ueN = (self._ueN | 0) + 1; self._fire("updateend", {}); }
+    });
+  }
+  /* Parser reset (abort, stream change): pending bytes and demuxer state belong
+   * to the abandoned stream, and `_epoch` cuts the processing of bytes still
+   * queued. The frame BUFFER stays: MSE loses nothing on abort(), and it is what
+   * lets the reader serve the position again after a seek. */
+  _reset(why) {
+    this._epoch++;
+    this._in = new Uint8Array(0);
+    this._moof = null;
+    this._probeBuf = null;
+    if (this._backend && typeof this._backend.reset === "function") {
+      try { this._backend.reset(); } catch (e) {}
+    }
+    this._segDbg = 0; this._apDbg = 0; this._mdatFed = 0; this._mpDbg = 0;
+    this._emit({ ev: "reset", k: this._kind, why: why, ep: this._epoch });
+  }
+
+  abort() {
+    this._abN = (this._abN | 0) + 1;
+    this._emit({ ev: "abort", k: this._kind, ep: this._epoch, upd: this._updating, pend: this._pending });
+    this._reset("abort");
+  }
+
+  /* remove(start, end): REAL removal of the frames overlapping [start, end) (a
+   * straddling frame goes away as a whole: the reader resumes on a key frame).
+   * A removal covering the playback position leaves the reader with no data at
+   * ct: we hand it ct as a target again, it will wait for re-appended bytes. */
+  remove(start, end) {
+    const a = +start, b = +end;
+    const ct = this._ms._clock();
+    this._rmN = (this._rmN | 0) + 1;
+    let r = { removed: 0, bytes: 0 };
+    if (isFinite(a) && isFinite(b)) r = this._buf.remove(a, b);
+    this._emit({ ev: "remove", k: this._kind, a: a, b: b, ct: r2(ct), ep: this._epoch, rm: r.removed });
+    if (!isFinite(a) || !isFinite(b)) return;
+    if (b > a && ct >= a - 0.5 && ct <= b + 0.5 && this._reader) this._reader.seek(ct);
+  }
+
+  changeType(mime) {
+    if (!isTypeSupported(mime, this._ms.opt, (e) => this._emit(e)))
+      throw new DOMException("Not supported: " + mime, "NotSupportedError");
+    this._mime = mime;
+    this._kind = /^audio\//i.test(mime) ? "a" : "v";
+    this._reset("changeType");
+    /* Another mime = maybe another CONTAINER (video/mp4 -> video/webm on a codec
+     * change): probe again, otherwise WebM bytes are read as MP4 boxes. */
+    this._mp4mode = false; this._backend = null; this._probeBuf = null;
+    this._emit({ ev: "change-type", mime: mime });
+  }
+
+  _destroy() {
+    if (this._reader) { try { this._reader.destroy(); } catch (e) {} }
+    this._reader = null;
+    try { this._buf.clear(); } catch (e) {}
+  }
+
+  /* Container routing: on the first bytes ask probe() (mp4 | webm | ts | adts…).
+   * mp4 keeps the historical path (box reassembler); the others go through their
+   * pushed demuxer (demux-webm.js / demux-ts.js / ADTS). */
+  _push(u8) {
+    const ep = this._epoch;
+    if (!this._backend && !this._mp4mode) {
+      this._probeBuf = cat(this._probeBuf || new Uint8Array(0), u8);
+      if (this._probeBuf.length < 16) return null;
+      const c = (probe(this._probeBuf)) || "mp4";
+      const pre = this._probeBuf;
+      this._probeBuf = null;
+      this._emit({ ev: "container", k: this._kind, c: c, mime: this._mime, b: hexs(pre, 24) });
+      if (c !== "mp4") this._backend = createDemux(c);
+      if (!this._backend) { this._mp4mode = true; return this._pushMp4(pre, ep); }
+      return this._runEvents(this._backend.push(pre), ep);
+    }
+    if (this._mp4mode) return this._pushMp4(u8, ep);
+    if (!this._backend) return null;
+    const evs = this._backend.push(u8);
+    if (this._beDbg < 8) {
+      this._beDbg++;
+      this._emit({ ev: "demux-events", k: this._kind, n: evs.length,
+                   s: this._backend.stat ? this._backend.stat() : null, b: hexs(u8, 16) });
+    }
+    return this._runEvents(evs, ep);
+  }
+
+  _runEvents(list, ep) {
+    if (ep === undefined) ep = this._epoch;
+    if (!list || !list.length) return null;
+    for (let i = 0; i < list.length; i++) {
+      if (this._ms._destroyed || this._epoch !== ep) return null;   // reset in progress
+      this._ev(list[i], ep);
+    }
+    return null;
+  }
+
+  /* Events of a non-mp4 demuxer: init (same shape as parseInit) or samples.
+   * A muxed container (ts, webm, mkv) carries both tracks: each SourceBuffer
+   * keeps only its own (e.kind). */
+  _ev(e, ep) {
+    if (e.kind && e.kind !== this._kind) return;
+    if (e.t === "init") {
+      this._applyInit({
+        codec: e.codec || "", codecString: e.codec || "", width: e.width | 0, height: e.height | 0,
+        channels: e.channels | 0, rate: e.rate | 0, timescale: 1, duration: e.duration || 0,
+        extradata: e.extradata || new Uint8Array(0), annexb: !!e.annexb
+      });
+      return;
+    }
+    if (e.t === "samples") this._feed(e.samples || [], e.ts || 1, ep);
+  }
+  /* MP4 reassembler: players append in 32-64 KB chunks that cut boxes anywhere.
+   * A box is only handed over when complete. */
+  _pushMp4(u8, ep) {
+    if (ep === undefined) ep = this._epoch;
+    this._in = cat(this._in, u8);
+    let off = 0;
+    const work = [];
+    let dropped = 0, nres = 0;
+    let part = null;                 // mdat still arriving (see _partialMdat)
+    while (this._in.length - off >= 8) {
+      const h = boxHdr(this._in, off), avail = this._in.length - off;
+      if (h && h.size >= 8 && printable4(h.type) && h.size <= avail + MAX_WAIT) {
+        if (h.size > avail) {                            // incomplete box: wait
+          /* …but a 4K segment's mdat is announced at 16-30 MB and YouTube appends
+           * it in pieces: the moof is in hand, so the samples it describes are cut
+           * out of the bytes already there (a reader that waits for the whole box
+           * shows nothing to the player, which then stops appending: measured TV
+           * 25/12, a 28.6 MB mdat stopped at 18.2 MB -> zero frames, frozen). */
+          if (h.type === "mdat" && this._moof) part = { hdr: h.hdr };
+          break;
+        }
+        work.push({ type: h.type, bytes: this._in.subarray(off, off + h.size) });
+        off += h.size;
+        continue;
+      }
+      /* RESYNC: invalid header = misaligned stream (reset in the middle of a box,
+       * truncated segment...): look for the next plausible box and drop what
+       * precedes it. Without it `_in` grew without end (measured TV 24/12: 125 MB). */
+      let j = -1;
+      const bb = this._in;
+      for (let k = off + 1; k + 8 <= bb.length; k++) {
+        const ti = ((bb[k + 4] << 24) | (bb[k + 5] << 16) | (bb[k + 6] << 8) | bb[k + 7]) >>> 0;
+        if (!ANCHORI[ti]) continue;
+        const h2 = boxHdr(bb, k);
+        if (h2 && h2.size >= 8 && h2.size <= (bb.length - k) + MAX_WAIT) { j = k; break; }
+      }
+      if (j < 0) break;                                  // nothing usable for now
+      dropped += j - off; nres++;
+      off = j;
+    }
+    if (dropped) {
+      this._emit({ ev: "resync", k: this._kind, drop: dropped, n: nres, rest: this._in.length - off,
+                   head: hexs(this._in, 16) });
+      this._anom("resync", { k: this._kind, drop: dropped });
+    }
+    if (off > 0) this._in = this._in.slice(off);
+    /* `_in` never grows without end: when what remains does NOT begin with a
+     * plausible header and exceeds RESYNC_W, keep only the tail. A valid but
+     * incomplete header is kept (box in progress). */
+    let bok = false;
+    if (this._in.length > RESYNC_W) {
+      const hh = boxHdr(this._in, 0);
+      bok = !!(hh && hh.size >= 8 && printable4(hh.type) && hh.size <= this._in.length + MAX_WAIT);
+    }
+    if (!bok && this._in.length > RESYNC_W) {
+      const d = this._in.length - 16;
+      this._in = this._in.slice(d);
+      this._emit({ ev: "resync", k: this._kind, drop: d, hard: 1 });
+      this._anom("resync", { k: this._kind, drop: d, hard: 1 });
+    }
+    for (let i = 0; i < work.length; i++) {
+      if (this._ms._destroyed || this._epoch !== ep) return null;   // reset during the segment
+      this._box(work[i].type, work[i].bytes, ep);
+    }
+    /* the partial mdat starts at 0 of `_in` now (the boxes before it were sliced
+     * off): feed the samples whose data is complete. */
+    if (part && !this._ms._destroyed && this._epoch === ep) return this._partialMdat(part.hdr, ep);
+    return null;
+  }
+
+  _box(type, bytes, ep) {
+    if (type === "moov") return this._init(bytes);
+    if (type === "moof") { this._moof = bytes; return; }
+    if (type === "mdat") {
+      if (!this._moof) {
+        this._emit({ ev: "no-moof", k: this._kind });
+        this._anom("no-moof", { k: this._kind });
+        return;
+      }
+      const seg = cat(this._moof, bytes);        // moof at offset 0 (dataOffset relative to the moof)
+      this._moof = null;
+      return this._segment(seg, ep);
+    }
+    return;                                    // ftyp, styp, sidx, ssix, prft, emsg, free, skip…
+  }
+
+  /* MSE init = ftyp + moov (no sidx): one track per SourceBuffer. */
+  _init(moovBytes) {
+    const info = demuxOf(this._ms).parseInit(moovBytes);
+    if (info.error) {
+      this._emit({ ev: "init-error", k: this._kind, m: info.error });
+      this._anom("init-err", { k: this._kind, m: info.error });
+      return;
+    }
+    this._applyInit(info);
+  }
+  /* Track creation from a track description (mp4 or demuxer): all the
+   * codec/extradata/mime knowledge lives in the reader (EmssTrackReader.mount). */
+  _applyInit(info) {
+    /* 2nd init on the same SourceBuffer (quality change / new track): EMSS does
+     * not change track on an open source. Same format -> keep going; otherwise
+     * report and touch nothing. */
+    if (this._info) {
+      const same = this._info.codec === info.codec &&
+                   this._info.width === info.width && this._info.height === info.height;
+      this._emit({ ev: "reinit", k: this._kind, same: !!same, codec: info.codec,
+                   w: info.width, h: info.height });
+      if (same) this._timescale = info.timescale || 1;
+      return;
+    }
+    this._info = info;
+    this._timescale = info.timescale || 1;
+    this._emit({ ev: "init", k: this._kind, codec: info.codec, tid: info.trackId,
+                 w: info.width, h: info.height, ch: info.channels, rate: info.rate,
+                 ts: info.timescale, dur: r2(info.duration), x: info.extradata.length });
+    if (!this._ms._emss) return;
+    const self = this;
+    if (this._reader) return;
+    const r = new EmssTrackReader({
+      kind: this._kind,
+      buffer: this._buf,
+      source: this._ms._emss,
+      platform: this._ms._platform,
+      clock: () => self._ms._clock(),
+      log: (e) => { self._rlog(e); },
+      maxFeedAhead: numOf(this._ms.opt, "maxFeedAhead"),
+      fps: numOf(this._ms.opt, "fps"),
+      canNudge: true
+    });
+    this._reader = r;
+    r.mount({
+      codec: info.codec, codecString: info.codecString || codecOf(this._mime),
+      width: info.width | 0, height: info.height | 0,
+      channels: info.channels | 0, rate: info.rate | 0,
+      timescale: info.timescale || 1, duration: info.duration || 0,
+      extradata: info.extradata, annexb: !!info.annexb
+    });
+    if (!r.trackId) { this._reader = null; return; }       // track refused by the platform
+    this._ms._maybeOpen();
+  }
+
+  /* Reader log (emss-reader.js) -> the library event stream (neutral names). The
+   * reader's own event names are kept; its seek target `t` is exposed as `tt`
+   * (so it never collides with a timestamp). */
+  _rlog(e) {
+    if (!e) return;
+    /* A seek announced by the platform: the page will re-append on ANOTHER time
+     * base. The WebM/TS demuxers hold sampling state that must be reset — the page
+     * calls abort() for video but NOT for audio (measured TV 24/12, journal 54).
+     * NOT for MP4 though: emptying `_in` in the middle of a box loses the end of
+     * the segment being appended (11 MB dropped). */
+    if (e.ev === "seek" && !this._mp4mode) this._reset("seek");
+    const o = {};
+    for (const k in e) { if (k === "ev" || k === "t") continue; o[k] = e[k]; }
+    if (e.t !== undefined) o.tt = e.t;
+    o.ev = e.ev;
+    this._emit(o);
+    if (READER_ANOM[e.ev]) this._anom(e.ev, e);
+  }
+  /* A segment (moof + mdat) -> samples -> frame buffer. `_mdatFed` = how many of
+   * its samples the partial path (_partialMdat) already fed: only the
+   * remainder is fed here (no duplicate). */
+  _segment(seg, ep) {
+    const r = demuxOf(this._ms).parseSegment(seg);
+    if (r.error) {
+      this._emit({ ev: "segment-error", k: this._kind, m: r.error });
+      this._anom("seg-err", { k: this._kind, m: r.error });
+      return;
+    }
+    if (this._segDbg < 4) {                       // first 4 segments of the epoch
+      this._segDbg++;
+      const s0 = (r.samples || [])[0];
+      this._emit({ ev: "segment", k: this._kind, n: (r.samples || []).length, ep: this._epoch,
+                   t0: s0 ? r2(s0.dts / (this._timescale || 1)) : null, key: s0 ? !!s0.key : null });
+    }
+    const fed = this._mdatFed | 0;
+    this._mdatFed = 0;
+    this._feed((r.samples || []).slice(fed), this._timescale || 1, ep);
+  }
+
+  /* An mdat that is still arriving: the moof is in hand, so the samples it
+   * describes are cut out of the bytes already received (parseSegment marks a
+   * sample whose data runs past them `trunc`). The complete ones are fed now,
+   * the rest waits in `_in` for the next append; when the box is complete
+   * `_segment` feeds only the remainder (`_mdatFed`). */
+  _partialMdat(hdr, ep) {
+    if (this._epoch !== ep || !this._moof) return null;
+    const avail = this._in.length;
+    if (avail <= hdr) return null;                 // header alone: no payload yet
+    const seg = cat(this._moof, this._in);         // moof at 0, then the mdat box as received
+    const r = demuxOf(this._ms).parseSegment(seg);
+    if (r.error) {
+      this._emit({ ev: "segment-error", k: this._kind, m: r.error, part: 1 });
+      this._anom("seg-err", { k: this._kind, m: r.error });
+      return null;
+    }
+    const samples = r.samples || [];
+    let k = 0;
+    while (k < samples.length && !samples[k].trunc) k++;   // complete ones are a prefix
+    const fed = this._mdatFed | 0;
+    if (k <= fed) return null;
+    this._mdatFed = k;
+    if (this._mpDbg < 6) {
+      this._mpDbg++;
+      this._emit({ ev: "mdat-part", k: this._kind, got: k, of: samples.length, avail: avail });
+    }
+    this._feed(samples.slice(fed, k), this._timescale || 1, ep);
+    return null;
+  }
+
+  /* Demuxed samples -> frames in SECONDS on the MediaSource timeline -> buffer.
+   * No packet is pushed here: the reader (EmssTrackReader) does it at the pace
+   * of the clock, and the overlap / append-window / timestampOffset rules are
+   * the buffer's. The timeline is the MEDIA one, taken as it comes: the player
+   * commands (its clock is the reference), nothing is rebased. */
+  _feed(samples, ts, ep) {
+    if (!samples || !samples.length) return null;
+    if (this._ms._destroyed || this._epoch !== ep) return null;
+    if (!this._segOnce) {
+      this._segOnce = true;
+      this._emit({ ev: "segment-first", k: this._kind, n: samples.length,
+                   t0: r2(samples[0].dts / ts), dur: r2(samples[0].dur / ts), key: !!samples[0].key });
+    }
+    const out = [];
+    for (let i = 0; i < samples.length; i++) {
+      const sm = samples[i];
+      let pts = sm.dts / ts;
+      if (pts < 0) pts = 0;                      // audio pre-roll: the platform dislikes PTS < 0
+      /* COPY the frame: `sm.data` is a view on the segment buffer (moof+mdat, up
+       * to 16 MB in 4K). While one frame of the segment is kept, the whole parent
+       * stays pinned -> "Array buffer allocation failed" (TV 24/12). */
+      let dta = sm.data;
+      if (dta && dta.length) dta = dta.slice();
+      out.push({ pts: pts, dts: pts, dur: sm.dur / ts, key: !!sm.key, data: dta });
+    }
+    const r = this._buf.append(out, {
+      timestampOffset: this._tsOff,
+      appendWindowStart: this._awS === undefined ? -Infinity : this._awS,
+      appendWindowEnd: this._awE === undefined ? Infinity : this._awE
+    });
+    if ((r.overlap || r.window) && this._bdDbg < 4) {
+      this._bdDbg++;
+      this._emit({ ev: "feed-drop", k: this._kind, add: r.added, ov: r.overlap, win: r.window });
+    }
+    /* ANOMALY: a whole batch dropped (the page appends a range we believe we
+     * already hold). Traced with the requested pts range, once per 2 s. */
+    if (r.overlap && !r.added) {
+      const now = Date.now();
+      if (!this._ovAt || now - this._ovAt > 2000) {
+        this._ovAt = now;
+        this._anom("bufdrop-all", { k: this._kind, ov: r.overlap, at: r2(out[0].pts),
+                                    to: r2(out[out.length - 1].pts), n: out.length });
+      }
+    }
+    /* ANOMALY: a frame duration capped by the buffer = a demuxer gave a giant gap
+     * (position jump without reset): the hole looked buffered (freeze 23/12). */
+    if (r.dur) {
+      this._anom("dur-big", { k: this._kind, n: r.dur, at: r2(out[0].pts),
+                              dmax: r2(this._buf.stats().maxDur) });
+    }
+    if (this._reader) this._reader.tick();
+    return r;
+  }
+
+  /* End of stream: flush the demuxer into the buffer, then appendEndOfTrack* of
+   * the track (a later seek revives it: doc/emss-player.md §5.3). */
+  async _end() {
+    if (this._ended || this._eot) return;
+    this._ended = true;
+    try { await this._chain; } catch (e) {}
+    if (this._backend && this._backend.flush) {
+      try { this._runEvents(this._backend.flush(), this._epoch); } catch (e) {}
+    }
+    if (this._reader) {
+      try { await this._reader.endOfTrack(); } catch (e) {}
+      this._eot = !!this._reader._eot;
+    }
+  }
+}
+
+/* ---------- MP4 boxes: header, resync anchors, bounds ---------- */
+/* Box header at offset i: { size, type } or null when unreadable (size 1 = large
+ * size, 0 = until the end of the buffer). */
+function boxHdr(b, i) {
+  if (b.length - i < 8) return null;
+  let size = u32(b, i);
+  const type = fourcc(b, i + 4);
+  if (size === 1) {
+    if (b.length - i < 16) return null;
+    size = u32(b, i + 8) * 4294967296 + u32(b, i + 12);
+  } else if (size === 0) size = b.length - i;
+  return { size: size, type: type };
+}
+function printable4(s) {
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x20 || c > 0x7e) return false; }
+  return true;
+}
+/* Resync anchors (fourcc as integers, to scan fast): a plausible size AND a known
+ * box type. moof mdat styp sidx moov ftyp free prft emsg ssix */
+const ANCHORI = { 1836019558: 1, 1835295092: 1, 1937013104: 1, 1936286840: 1,
+                  1836019574: 1, 1718909296: 1, 1718773093: 1, 1886545524: 1,
+                  1701671783: 1, 1936943480: 1 };
+const MAX_WAIT = 32 * 1048576;            // beyond this, an announced size will never arrive
+const RESYNC_W = 1048576;                 // beyond this, a stream with no header is dropped
+
+
+
+
+

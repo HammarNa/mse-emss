@@ -1,0 +1,43 @@
+{
+  "name": "mse-emss",
+  "version": "1.0.0",
+  "description": "4K HDR video in a Tizen WebView: Media Source Extensions implemented on top of the Samsung EMSS (tizentvwasm) hardware player.",
+  "type": "module",
+  "main": "src/index.js",
+  "private": true,
+  "scripts": {
+    "build": "node build/build_mse_emss.mjs",
+    "test": "node test/mse_emss_test.mjs"
+  },
+  "license": "MIT",
+  "author": "HammarNa",
+  "keywords": [
+    "tizen",
+    "tizen-tv",
+    "samsung",
+    "4k",
+    "hdr",
+    "media-source-extensions",
+    "mse",
+    "emss",
+    "tizentvwasm",
+    "av1",
+    "vp9",
+    "webview"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HammarNa/mse-emss.git"
+  },
+  "homepage": "https://github.com/HammarNa/mse-emss#readme",
+  "bugs": {
+    "url": "https://github.com/HammarNa/mse-emss/issues"
+  },
+  "files": [
+    "src",
+    "dist",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ]
+}
