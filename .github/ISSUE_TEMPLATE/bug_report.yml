@@ -1,0 +1,109 @@
+name: Bug report
+description: Something does not play, stalls, seeks wrong, or the picture stays 1080p.
+title: "[bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing `mse-emss`. The two things that make a report actionable are the
+        **TV model + Tizen version** and a **stats for nerds** screenshot. If you can, also
+        pass `log: (e) => console.debug(e)` to `install()` / `attach()` and paste the last
+        ~30 events.
+
+  - type: input
+    id: tv
+    attributes:
+      label: TV model
+      placeholder: Samsung S95B (2022)
+    validations:
+      required: true
+
+  - type: input
+    id: tizen
+    attributes:
+      label: Tizen version
+      description: Settings -> General -> About this TV, or `tizen.systeminfo.getPropertyValue("Firmware")` in a web app.
+      placeholder: "6.5"
+    validations:
+      required: true
+
+  - type: input
+    id: available
+    attributes:
+      label: "`MseEmss.available()`"
+      description: The value it returns in your page before you call `install()` / `attach()`.
+      placeholder: "true / false"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How do you load it?
+      options:
+        - "MseEmss.install() — transparent (dash.js / hls.js / shaka-player / YouTube TV player)"
+        - "MseEmss.attach(video) — explicit MSE code"
+        - "examples/install.html or examples/attach.html untouched"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: player
+    attributes:
+      label: Player
+      options:
+        - dash.js
+        - hls.js
+        - shaka-player
+        - YouTube TV player (leanback)
+        - my own MSE code
+        - other (say it below)
+    validations:
+      required: true
+
+  - type: input
+    id: stream
+    attributes:
+      label: Stream / container / codecs
+      description: What you feed it, and what `MseEmss.isTypeSupported(...)` answered.
+      placeholder: 'fMP4, video/mp4; codecs="av01.0.12M.08" + opus -> true'
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: Black screen, audio only, 1080p instead of 2160p, stall at a given time, seek jumps, QuotaExceededError…
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      placeholder: 3840x2160@60 HDR (stats for nerds), no stall after a backward seek
+    validations:
+      required: true
+
+  - type: textarea
+    id: nerdstats
+    attributes:
+      label: Stats for nerds
+      description: In the YouTube TV player, open the Stats for nerds overlay and paste the screenshot here. Otherwise give viewport / resolution / codec / colour.
+      placeholder: Viewport 3840x2160 · Current/Optimal 3840x2160@60 · Codecs av01… · Color smpte2084/bt2020
+
+  - type: textarea
+    id: log
+    attributes:
+      label: log output
+      description: 'Last ~30 events with `install({ log: (e) => console.debug(e) })`. Prefix is fine: they are already short.'
+      render: json
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I read `doc/mse-emss.md` (options, events, limits).
+          required: false
+        - label: This is not a DRM / CENC request — v1 has no DRM.
+          required: false

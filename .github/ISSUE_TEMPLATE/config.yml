@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: API reference (options, events, limits)
+    url: https://github.com/HammarNa/mse-emss/blob/main/doc/mse-emss.md
+    about: Read this first — 2 minutes, it answers most "how do I" questions.
+  - name: OTube — the reference app
+    url: https://github.com/HammarNa/otube
+    about: YouTube in 4K HDR on Tizen, one .wgt, built on mse-emss.
