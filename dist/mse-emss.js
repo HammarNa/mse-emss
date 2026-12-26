@@ -3609,6 +3609,13 @@ class MseEmssSource extends Ev {
   _tick() {
     if (this._destroyed) return;
     const ct = this._clock();
+    /* A jump of the clock (|Δ| > 2 s between two 50 ms ticks) IS a seek, whatever
+     * the order of the platform's events: its 'seek' event can arrive after this
+     * tick, and the "cursor lagging" detector below then compared the NEW ct with
+     * the OLD cursor (bench seek-far 26/12: mse-stall sev error, ct 299.06,
+     * nx 20.7, fr 2339 — a false alarm on the evening's only error entry). */
+    const jump = isFinite(this._ctPrev) && Math.abs(ct - this._ctPrev) > 2;
+    this._ctPrev = ct;
     /* position before the seek (give-up direction: backward / forward) */
     let anyPend = false;
     for (let q = 0; q < this._sbs.length; q++) {
@@ -3622,13 +3629,16 @@ class MseEmssSource extends Ev {
       if (!r) continue;
       r.tick();
       /* ANOMALY "cursor lagging": the reader has frames to serve but its cursor
-       * stayed far behind the clock. Traced once per 2.5 s. */
-      if (sb._buf.length && r._isOpen && r._pendingSeek === null && ct - r._next > 3) {
+       * stayed > 3 s behind the clock FOR 1.25 s (25 ticks). A seek whose 'seek'
+       * event has not been dispatched yet must not be reported (`jump` above, and
+       * the 25 ticks absorb a late event). Traced then once per 5 s. */
+      const lagging = sb._buf.length && r._isOpen && r._pendingSeek === null && !jump && ct - r._next > 3;
+      if (lagging) {
         sb._stkN = (sb._stkN | 0) + 1;
-        if (sb._stkN % 50 === 1) {
+        if (sb._stkN === 25 || (sb._stkN > 25 && (sb._stkN - 25) % 100 === 0)) {
           this._anom("stall", { k: sb._kind, ct: r2(ct), nx: r2(r._next), fr: sb._buf.length, rs: r._isOpen });
         }
-      }
+      } else if (sb._stkN) sb._stkN = 0;
       /* ANOMALY "seek target blocked": pending for more than 5 s. */
       if (r._pendingSeek !== null) {
         if (!sb._skAt) sb._skAt = Date.now();

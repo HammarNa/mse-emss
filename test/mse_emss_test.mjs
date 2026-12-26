@@ -1164,6 +1164,40 @@ section("32. seek 0.2 ms before the video key: nudge at once, no seekNudgeMs wai
         appended.slice(nApp32).filter((p) => p.sess === 4).map((p) => p.pts));
 }
 
+/* ================= 33. the clock jumps before the 'seek' event =================
+ * bench seek-far 26/12: `mse-stall` sev error at ct 299.06 with nx 20.7 — the tick
+ * compared the NEW clock with the OLD cursor because the platform's 'seek' event
+ * had not been dispatched yet (the only error entry of the evening). A clock jump
+ * is a seek; a lag that lasts (1.25 s) is still reported. */
+section("33. clock jump before the platform's seek event: no false stall; a lasting lag is still traced");
+{
+  video.currentTime = 0;
+  const ms33 = new MS();
+  const sv33 = ms33.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const sa33 = ms33.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  const o33 = new Promise((res) => ms33.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms33);
+  await o33;
+  await ap(sv33, box('moov', VINIT));
+  await ap(sa33, box('moov', AINIT));
+  await sleep(400);
+  await ap(sv33, vseg(0, 1, true), vseg(1, 1, false), vseg(2, 1, false));
+  await ap(sa33, aseg(0, 1), aseg(1, 1), aseg(2, 1));
+  await sleep(300);                                      // the reader pushed 0..2.5, cursor at ~2.5
+  const stallN = () => evs('vec-anom').filter((e) => e.kind === 'stall').length;
+  const nSt33 = stallN();
+  video.currentTime = 20;                                // the page moves the clock: no 'seek' event (yet)
+  await sleep(600);
+  check("a clock jump without its seek event is not reported as a stall",
+        stallN() === nSt33, evs('vec-anom').filter((e) => e.kind === 'stall'));
+  await sleep(1100);                                     // 1.7 s stuck: the cursor really lags
+  check("a lag that lasts (25 ticks = 1.25 s) is still traced as a stall",
+        stallN() > nSt33, evs('vec-anom').filter((e) => e.kind === 'stall').slice(-2));
+  await platformSeek('v', 20, 7);
+  await platformSeek('a', 20, 7);
+  await sleep(200);
+}
+
 /* ================= 22. error in _push: the chain survives =================
  * A failed allocation (or a throwing parser) must not leave `_in` occupied forever:
  * we empty it, trace (once/s), and the next append goes through. */
