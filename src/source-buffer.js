@@ -323,14 +323,14 @@ export class MseEmssSourceBuffer extends Ev {
     let part = null;                 // mdat still arriving (see _partialMdat)
     while (this._in.length - off >= 8) {
       const h = boxHdr(this._in, off), avail = this._in.length - off;
-      if (h && h.size >= 8 && printable4(h.type) && h.size <= avail + MAX_WAIT) {
+      if (h && h.size >= 8 && printable4(h.type) && h.size <= avail + waitFor(h)) {
         if (h.size > avail) {                            // incomplete box: wait
           /* …but a 4K segment's mdat is announced at 16-30 MB and YouTube appends
            * it in pieces: the moof is in hand, so the samples it describes are cut
            * out of the bytes already there (a reader that waits for the whole box
            * shows nothing to the player, which then stops appending: measured TV
            * 25/12, a 28.6 MB mdat stopped at 18.2 MB -> zero frames, frozen). */
-          if (h.type === "mdat" && this._moof) part = { hdr: h.hdr };
+          if (h.type === "mdat" && this._moof) part = { hdr: h.hl };
           break;
         }
         work.push({ type: h.type, bytes: this._in.subarray(off, off + h.size) });
@@ -346,7 +346,7 @@ export class MseEmssSourceBuffer extends Ev {
         const ti = ((bb[k + 4] << 24) | (bb[k + 5] << 16) | (bb[k + 6] << 8) | bb[k + 7]) >>> 0;
         if (!ANCHORI[ti]) continue;
         const h2 = boxHdr(bb, k);
-        if (h2 && h2.size >= 8 && h2.size <= (bb.length - k) + MAX_WAIT) { j = k; break; }
+        if (h2 && h2.size >= 8 && h2.size <= (bb.length - k) + waitFor(h2)) { j = k; break; }
       }
       if (j < 0) break;                                  // nothing usable for now
       dropped += j - off; nres++;
@@ -364,12 +364,17 @@ export class MseEmssSourceBuffer extends Ev {
     let bok = false;
     if (this._in.length > RESYNC_W) {
       const hh = boxHdr(this._in, 0);
-      bok = !!(hh && hh.size >= 8 && printable4(hh.type) && hh.size <= this._in.length + MAX_WAIT);
+      bok = !!(hh && hh.size >= 8 && printable4(hh.type) && hh.size <= this._in.length + waitFor(hh));
     }
     if (!bok && this._in.length > RESYNC_W) {
       const d = this._in.length - 16;
+      const hh = boxHdr(this._in, 0);
+      /* what was thrown away: the announced box (if any) says WHY — a legible
+       * type with an absurd size is a real box we refused, garbage is garbage. */
+      this._emit({ ev: "resync", k: this._kind, drop: d, hard: 1, moof: !!this._moof,
+                   ep: this._epoch, type: hh && printable4(hh.type) ? hh.type : "",
+                   size: hh ? hh.size : -1, head: hexs(this._in, 24) });
       this._in = this._in.slice(d);
-      this._emit({ ev: "resync", k: this._kind, drop: d, hard: 1 });
       this._anom("resync", { k: this._kind, drop: d, hard: 1 });
     }
     for (let i = 0; i < work.length; i++) {
@@ -557,13 +562,18 @@ export class MseEmssSourceBuffer extends Ev {
       this._emit({ ev: "feed-drop", k: this._kind, add: r.added, ov: r.overlap, win: r.window });
     }
     /* ANOMALY: a whole batch dropped (the page appends a range we believe we
-     * already hold). Traced with the requested pts range, once per 2 s. */
+     * already hold). Traced with the requested pts range, once per 2 s.
+     * A batch is only "all dropped" when it SPANS something: one duplicated
+     * audio frame (at == to, n 1) fired mse-bufdrop-all as an error five times
+     * in one minute of playback (TV 26/12). */
     if (r.overlap && !r.added) {
+      const last = out[out.length - 1];
+      const span = out.length > 1 ? (last.pts + (last.dur || 0) - out[0].pts) : 0;
       const now = Date.now();
-      if (!this._ovAt || now - this._ovAt > 2000) {
+      if (span > 0.5 && (!this._ovAt || now - this._ovAt > 2000)) {
         this._ovAt = now;
         this._anom("bufdrop-all", { k: this._kind, ov: r.overlap, at: r2(out[0].pts),
-                                    to: r2(out[out.length - 1].pts), n: out.length });
+                                    to: r2(last.pts), n: out.length, span: r2(span) });
       }
     }
     /* ANOMALY: a frame duration capped by the buffer = a demuxer gave a giant gap
@@ -599,11 +609,14 @@ function boxHdr(b, i) {
   if (b.length - i < 8) return null;
   let size = u32(b, i);
   const type = fourcc(b, i + 4);
+  let hl = 8;
   if (size === 1) {
     if (b.length - i < 16) return null;
     size = u32(b, i + 8) * 4294967296 + u32(b, i + 12);
+    hl = 16;
   } else if (size === 0) size = b.length - i;
-  return { size: size, type: type };
+  const anc = !!ANCHORI[((b[i + 4] << 24) | (b[i + 5] << 16) | (b[i + 6] << 8) | b[i + 7]) >>> 0];
+  return { size: size, type: type, hl: hl, anc: anc };
 }
 function printable4(s) {
   for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x20 || c > 0x7e) return false; }
@@ -614,8 +627,17 @@ function printable4(s) {
 const ANCHORI = { 1836019558: 1, 1835295092: 1, 1937013104: 1, 1936286840: 1,
                   1836019574: 1, 1718909296: 1, 1718773093: 1, 1886545524: 1,
                   1701671783: 1, 1936943480: 1 };
-const MAX_WAIT = 32 * 1048576;            // beyond this, an announced size will never arrive
+const MAX_WAIT = 32 * 1048576;            // beyond this, an unknown box announcing a size will never arrive
+/* A box we RECOGNISE (moof/mdat/styp/sidx…) announces far more: a 2160p60 segment
+ * is ONE mdat of 40-60 MB at 90 Mbps. Measured TV 26/12: the mdat was announced
+ * ~55 MB while only ~2 MB had arrived -> the header failed the MAX_WAIT test, the
+ * anchor scan found nothing in the payload, and `resync hard` threw the whole
+ * segment away — 11 times, 34.9 MB in 51 s, 50 s frozen at ct 894.51. The bound
+ * only exists to stop an endless wait on an absurd size. */
+const MAX_WAIT_BIG = 128 * 1048576;
 const RESYNC_W = 1048576;                 // beyond this, a stream with no header is dropped
+/* How long a box of this header may still be incomplete and be waited for. */
+function waitFor(h) { return h && h.anc ? MAX_WAIT_BIG : MAX_WAIT; }
 
 
 

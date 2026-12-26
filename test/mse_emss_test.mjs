@@ -919,6 +919,102 @@ section("28. partial mdat: complete samples fed while the mdat arrives, remainde
   OPTS.demux.parseSegment = origPS;
 }
 
+/* ================= 29. 4K segment: a 55 MB mdat announced, 1.5 MB in hand =================
+ * Measured TV 26/12 (journal 12:24:01 -> 12:25:13): 2160p60 AV1 at ~90 Mbps -> ONE mdat
+ * announced ~55 MB while YouTube had appended 1-2 MB. The header failed the MAX_WAIT
+ * test (32 MiB), the anchor scan found nothing in the payload and `resync hard` threw
+ * the segment away — 11 times, 34.9 MB in 51 s -> 50 s frozen at ct 894.51. A
+ * RECOGNISED box (moof/mdat/styp/sidx…) is waited for up to MAX_WAIT_BIG instead. */
+section("29. 4K mdat announced 55 MB, 1.5 MB arrived: waited for (no resync), samples fed as they come");
+{
+  video.currentTime = 0;
+  const ms29 = new MS();
+  const sv29 = ms29.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const o29 = new Promise((res) => ms29.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms29);
+  await o29;
+  await ap(sv29, box('moov', VINIT));
+  await sleep(400);
+
+  const origPS = OPTS.demux.parseSegment;
+  OPTS.demux.parseSegment = (seg) => {
+    const x = parseBox(seg);
+    const moofLen = new DataView(seg.buffer, seg.byteOffset, 4).getUint32(0);
+    const avail = Math.max(0, seg.length - moofLen - 8);
+    let pos = 0;
+    return { samples: x.obj.samples.map((s) => {
+      const n = s.n || 8;
+      const sm = { ...s, data: new Uint8Array(n), trunc: (pos + n) > avail };
+      pos += n;
+      return sm;
+    }) };
+  };
+  const MB = 1048576, have = Math.round(1.5 * MB);
+  const head = new Uint8Array(8 + have);
+  new DataView(head.buffer).setUint32(0, 8 + 55 * MB);         // the box announces 55 MB
+  head.set([0x6d, 0x64, 0x61, 0x74], 4);                      // 'mdat'
+  const moof29 = box('moof', { samples: [{ dts: 0, dur: 500, key: true, n: 400 },
+                                         { dts: 500, dur: 500, key: false, n: 2 * MB }] });
+  const nR29 = evs('vec-resync').length, nApp29 = appended.length;
+  await ap(sv29, moof29, head);
+  await sleep(200);
+  check("no resync on a 55 MB mdat: a recognised header is waited for",
+        evs('vec-resync').length === nR29, evs('vec-resync').slice(-1));
+  check("the mdat stays in _in (header + 1.5 MB), the moof is in hand",
+        sv29._in.length === 8 + have && sv29._moof !== null, sv29._in.length);
+  const v29 = appended.slice(nApp29).filter((p) => p.k === 'v');
+  check("the complete sample is fed while the mdat is still arriving",
+        v29.length === 1 && Math.abs(v29[0].pts) < 1e-6, v29.map((p) => p.pts));
+  /* junk is still junk: an unknown type with an absurd size is dropped as before */
+  const sv29b = ms29.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  await ap(sv29b, box('moov', AINIT));
+  await sleep(200);
+  const nJ29 = evs('vec-resync').length;
+  const junk29 = new Uint8Array(1200000);
+  new DataView(junk29.buffer).setUint32(0, 0x7ffffff0);
+  junk29.set([0x6a, 0x75, 0x6e, 0x6b], 4);                    // 'junk'
+  await ap(sv29b, junk29);
+  await sleep(200);
+  check("junk (unknown type, absurd size) is still dropped",
+        evs('vec-resync').length === nJ29 + 1 && sv29b._in.length <= 16, evs('vec-resync').slice(-1));
+  OPTS.demux.parseSegment = origPS;
+}
+
+/* ================= 30. bufdrop-all: a batch, not one duplicated frame =================
+ * TV 26/12: `mse-bufdrop-all` fired 5 times in one minute of playback with at == to
+ * — a single duplicated audio frame (overlap 1, added 0). The anomaly is meant for
+ * a whole range re-appended (the page appends what we already hold). */
+section("30. bufdrop-all: one duplicated frame raises nothing, a 5 s batch still does");
+{
+  video.currentTime = 0;
+  const ms30 = new MS();
+  const sa30 = ms30.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  const o30 = new Promise((res) => ms30.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms30);
+  await o30;
+  await ap(sa30, box('moov', AINIT));
+  await sleep(300);
+  const cnt30 = () => evs('vec-anom').filter((e) => e.kind === 'bufdrop-all').length;
+  const n0 = cnt30();
+  await ap(sa30, aseg(0, 0.5, 8));                     // one audio frame, buffered
+  await sleep(200);
+  check("the frame is buffered (no anomaly yet)", cnt30() === n0, evs('vec-anom').slice(-2));
+  await ap(sa30, aseg(0, 0.5, 8));                     // the same frame again: 1 overlap, 0 added
+  await sleep(200);
+  check("a duplicated single frame raises no bufdrop-all", cnt30() === n0, evs('vec-anom').slice(-2));
+  /* a real batch: 10 frames = 5 s, re-appended */
+  const moof10 = box('moof', { samples: Array.from({ length: 10 }, (_, i) =>
+    ({ dts: Math.round(i * 0.5 * 48000), dur: Math.round(0.5 * 48000), key: true, n: 8 })) });
+  const seg10 = cat2(moof10, box('mdat', {}));
+  await ap(sa30, seg10);
+  await sleep(200);
+  const n1 = cnt30();
+  check("the 5 s batch is buffered once", n1 === n0, evs('vec-anom').slice(-2));
+  await ap(sa30, seg10);
+  await sleep(200);
+  check("the same 5 s batch re-appended does raise bufdrop-all", cnt30() === n1 + 1, evs('vec-anom').slice(-2));
+}
+
 /* ================= 22. error in _push: the chain survives =================
  * A failed allocation (or a throwing parser) must not leave `_in` occupied forever:
  * we empty it, trace (once/s), and the next append goes through. */
