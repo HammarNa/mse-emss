@@ -36,6 +36,10 @@ const MAX_KEY_BACK = 30;
  * without a façade (EmssPlayer alone), the reader takes the normal path
  * (key <= target). */
 const SEEK_WAIT_MS = 1000;
+/* End of stream: how long the drain may wait for the platform's FULL back-pressure
+ * to release (it accepts ~maxFeedAhead ahead of the clock; the window slides as the
+ * clock advances). Past that we end the track with what was pushed. */
+const DRAIN_MAX_MS = 8000;
 const DTS_EPS = 1e-6;
 const EMPTY = new Uint8Array(0);
 
@@ -118,6 +122,7 @@ export class EmssTrackReader {
     this.clock = opts.clock || function () { return 0; };
     this.log = opts.log || function () {};
     this.maxFeedAhead = opts.maxFeedAhead > 0 ? opts.maxFeedAhead : MAX_FEED_AHEAD;
+    this.drainMaxMs = opts.drainMaxMs > 0 ? opts.drainMaxMs : DRAIN_MAX_MS;
     /* the façade can move the element clock to a common point (nudge): when a seek
      * target was not covered, it gets SEEK_WAIT_MS to do so. */
     this.canNudge = !!opts.canNudge;
@@ -496,17 +501,48 @@ export class EmssTrackReader {
 
   /* ---------- end of stream ---------- */
 
+  /* Everything still buffered goes to the platform, beyond maxFeedAhead too.
+   * The page calls endOfStream() as soon as ITS buffered range reaches the
+   * duration — often before the last seconds played (measured TV 26/12: eos at
+   * ct 312.4 on a 314.8 s video, 2.4 s left). Without this drain the frames past
+   * ct + maxFeedAhead were never pushed: appendEndOfTrack froze the track there
+   * and YouTube jumped to the next video with the tail missing.
+   * FULL back-pressure (the platform refuses beyond ~ct + maxFeedAhead) is retried
+   * while the clock advances; the drain gives up after drainMaxMs, on a lost
+   * session or when destroyed. Called by endOfTrack() (which already set _eot:
+   * the tick pump is stopped, nothing else pushes). Returns the frames pushed. */
+  async drainToEnd(maxMs) {
+    const until = Date.now() + (maxMs > 0 ? maxMs : this.drainMaxMs);
+    let n = 0;
+    for (;;) {
+      if (this._destroyed || this._trackId <= 0 || !this._isOpen) break;
+      if (this._pendingSeek !== null) break;            // a seek will place the cursor
+      const f = this._needKey ? this.buffer.keyAtOrAfter(this._next) : this.buffer.frameAtOrAfter(this._next);
+      if (!f) break;                                    // the buffer is empty from _next on
+      const r = await this._push(f);
+      if (r === "ok" || r === "skip") { n++; continue; }
+      if (r === "stop") break;                          // session lost
+      if (Date.now() >= until) break;                   // FULL: stop here, the tail is lost
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    return n;
+  }
+
   /* appendEndOfTrack* for this session. Sets _eot: nothing more is pushed until
-   * a seek reopens a session (_onSeek clears it). */
+   * a seek reopens a session (_onSeek clears it). The buffered frames are drained
+   * first (see drainToEnd). */
   async endOfTrack() {
     if (this._eot || !this._trackId || this._destroyed) return;
     this._eot = true;
     const ST = this.platform && this.platform.SideThreadElementaryMediaTrack;
     if (!ST) return;
+    let drained = 0;
+    try { drained = await this.drainToEnd(); } catch (e) {}
+    if (this._destroyed) return;
     try {
       if (typeof ST.appendEndOfTrackAsync === "function") await ST.appendEndOfTrackAsync(this._trackId, this._session);
       else if (typeof ST.appendEndOfTrackSync === "function") ST.appendEndOfTrackSync(this._trackId, this._session);
-      this.log({ ev: "end-of-track", k: this.kind, sess: this._session, fed: this._fed });
+      this.log({ ev: "end-of-track", k: this.kind, sess: this._session, fed: this._fed, drained: drained });
     } catch (e) {
       this.log({ ev: "end-of-track-error", k: this.kind, m: errstr(e) });
     }

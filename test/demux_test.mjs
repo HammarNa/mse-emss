@@ -214,6 +214,60 @@ for (const [name, want, annexb] of [["hevc_aac.mkv", "hev1.1.6.L60", false], ["h
         !!v && v.x > 0 && v.annexb === annexb, v && [v.annexb, v.x]);
 }
 
+/* ================= 6. WebM: a chunk that starts mid-stream (TV 26/12) =================
+ * After a seek the page appends the WebM audio in chunks that do NOT start on a
+ * Cluster (measured: 9841 bytes starting 7e bc 6d 81). The id read there is
+ * garbage whose size announced more bytes than the chunk held: the parser waited
+ * for them forever — buf grew to 5 MB, the audio track never grew again (its range
+ * stopped at 161.92 s) and the player froze on it for 110 s with no error at all.
+ * An id that is not a segment-level element means mid-stream: resync on the next
+ * Cluster (1F 43 B6 75). */
+section("6. WebM: a chunk that starts mid-stream resyncs on the next Cluster");
+{
+  const u8 = new Uint8Array(fs.readFileSync(path.join(FIX, "vp9_opus_c.webm")));
+  const cl = [];
+  for (let i = 0; i + 4 < u8.length; i++)
+    if (u8[i] === 0x1f && u8[i + 1] === 0x43 && u8[i + 2] === 0xb6 && u8[i + 3] === 0x75) cl.push(i);
+  const mid = cl[1] + 137;                                 // inside a cluster: not an element start
+  const junk = u8.slice(mid, cl[2] - 5);                   // mid-cluster, NO Cluster signature inside
+  const d = createDemux("webm");
+  d.push(u8);                                              // first load: EBML header + Tracks
+  d.reset();                                               // what a seek does (tracks kept)
+  const e1 = d.push(junk);
+  const c1 = collect(e1);
+  check("junk alone: no samples, the buffer keeps only a 3-byte tail (no runaway)",
+        c1.a.length + c1.v.length === 0 && d.stat().buf <= 3, [e1.map((x) => x.t), d.stat().buf]);
+  /* the exact TV shape: junk, then a whole Cluster inside the same chunk */
+  const mix = new Uint8Array(junk.length + (u8.length - cl[2]));
+  mix.set(junk, 0); mix.set(u8.slice(cl[2]), junk.length);
+  const e2 = d.push(mix);
+  const c2 = collect(e2);
+  check("junk + Cluster in one chunk: the Cluster is found (resync traced)",
+        e2.some((x) => x.t === "resync") && c2.a.length > 20, [e2.map((x) => x.t), c2.a.length]);
+  check("audio restarts on that Cluster (dts of the fixture, not a garbage offset)",
+        c2.a.length > 20 && c2.a[0].dts >= 0.3 && c2.a[0].dts < 1.5, c2.a.length && r3(c2.a[0].dts));
+  check("resync counter exposed in stat()", d.stat().rs >= 1, d.stat());
+  check("the internal buffer is empty again (no runaway)", d.stat().buf === 0, d.stat().buf);
+  /* junk that contains no Cluster at all: dropped, the 3-byte tail is kept */
+  const d2 = createDemux("webm");
+  d2.push(u8);
+  d2.reset();
+  const e3 = d2.push(new Uint8Array(70000).fill(0x5a));
+  check("junk without a Cluster is dropped (buffer bounded)",
+        collect(e3).a.length === 0 && d2.stat().buf <= 3, d2.stat().buf);
+  /* the second runaway (TV 26/12, 13:53:38): a chunk starting with 0x00 — rdId
+   * gave up (its length marker is past the 4-byte limit) and the parser waited
+   * for a 4th byte that was already there: buf 3 -> 32771 -> 6.8 MB. */
+  const d3 = createDemux("webm");
+  d3.push(u8);
+  d3.reset();
+  const e4 = d3.push(new Uint8Array(32768));                 // all zeros
+  check("junk starting with 0x00 (rdId null with bytes in hand): bounded too",
+        collect(e4).a.length === 0 && d3.stat().buf <= 3, d3.stat().buf);
+  const e5 = d3.push(u8.slice(cl[3]));                       // a real Cluster afterwards
+  check("...and the next Cluster is parsed", collect(e5).a.length > 20, collect(e5).a.length);
+}
+
 console.log("\n" + (fail ? fail + " FAILURE(S) / " + (pass + fail) : "OK - " + pass + " checks"));
 process.exit(fail ? 1 : 0);
 

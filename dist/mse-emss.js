@@ -663,6 +663,10 @@ const MAX_KEY_BACK = 30;
  * without a façade (EmssPlayer alone), the reader takes the normal path
  * (key <= target). */
 const SEEK_WAIT_MS = 1000;
+/* End of stream: how long the drain may wait for the platform's FULL back-pressure
+ * to release (it accepts ~maxFeedAhead ahead of the clock; the window slides as the
+ * clock advances). Past that we end the track with what was pushed. */
+const DRAIN_MAX_MS = 8000;
 const DTS_EPS = 1e-6;
 const EMPTY = new Uint8Array(0);
 
@@ -745,6 +749,7 @@ class EmssTrackReader {
     this.clock = opts.clock || function () { return 0; };
     this.log = opts.log || function () {};
     this.maxFeedAhead = opts.maxFeedAhead > 0 ? opts.maxFeedAhead : MAX_FEED_AHEAD;
+    this.drainMaxMs = opts.drainMaxMs > 0 ? opts.drainMaxMs : DRAIN_MAX_MS;
     /* the façade can move the element clock to a common point (nudge): when a seek
      * target was not covered, it gets SEEK_WAIT_MS to do so. */
     this.canNudge = !!opts.canNudge;
@@ -1123,17 +1128,48 @@ class EmssTrackReader {
 
   /* ---------- end of stream ---------- */
 
+  /* Everything still buffered goes to the platform, beyond maxFeedAhead too.
+   * The page calls endOfStream() as soon as ITS buffered range reaches the
+   * duration — often before the last seconds played (measured TV 26/12: eos at
+   * ct 312.4 on a 314.8 s video, 2.4 s left). Without this drain the frames past
+   * ct + maxFeedAhead were never pushed: appendEndOfTrack froze the track there
+   * and YouTube jumped to the next video with the tail missing.
+   * FULL back-pressure (the platform refuses beyond ~ct + maxFeedAhead) is retried
+   * while the clock advances; the drain gives up after drainMaxMs, on a lost
+   * session or when destroyed. Called by endOfTrack() (which already set _eot:
+   * the tick pump is stopped, nothing else pushes). Returns the frames pushed. */
+  async drainToEnd(maxMs) {
+    const until = Date.now() + (maxMs > 0 ? maxMs : this.drainMaxMs);
+    let n = 0;
+    for (;;) {
+      if (this._destroyed || this._trackId <= 0 || !this._isOpen) break;
+      if (this._pendingSeek !== null) break;            // a seek will place the cursor
+      const f = this._needKey ? this.buffer.keyAtOrAfter(this._next) : this.buffer.frameAtOrAfter(this._next);
+      if (!f) break;                                    // the buffer is empty from _next on
+      const r = await this._push(f);
+      if (r === "ok" || r === "skip") { n++; continue; }
+      if (r === "stop") break;                          // session lost
+      if (Date.now() >= until) break;                   // FULL: stop here, the tail is lost
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    return n;
+  }
+
   /* appendEndOfTrack* for this session. Sets _eot: nothing more is pushed until
-   * a seek reopens a session (_onSeek clears it). */
+   * a seek reopens a session (_onSeek clears it). The buffered frames are drained
+   * first (see drainToEnd). */
   async endOfTrack() {
     if (this._eot || !this._trackId || this._destroyed) return;
     this._eot = true;
     const ST = this.platform && this.platform.SideThreadElementaryMediaTrack;
     if (!ST) return;
+    let drained = 0;
+    try { drained = await this.drainToEnd(); } catch (e) {}
+    if (this._destroyed) return;
     try {
       if (typeof ST.appendEndOfTrackAsync === "function") await ST.appendEndOfTrackAsync(this._trackId, this._session);
       else if (typeof ST.appendEndOfTrackSync === "function") ST.appendEndOfTrackSync(this._trackId, this._session);
-      this.log({ ev: "end-of-track", k: this.kind, sess: this._session, fed: this._fed });
+      this.log({ ev: "end-of-track", k: this.kind, sess: this._session, fed: this._fed, drained: drained });
     } catch (e) {
       this.log({ ev: "end-of-track-error", k: this.kind, m: errstr(e) });
     }
@@ -1544,6 +1580,34 @@ function webmDemux() {
       else if (id === 0x4489) duration = floatOf(b, vs, ve) * tsScale / 1e9;
     });
   }
+  /* ---------- resync ---------- */
+  /* The page appends WebM in ARBITRARY byte chunks and after a seek the first
+   * chunk does not start on a Cluster (measured TV 26/12: 9841 bytes starting
+   * 7e bc 6d 81). An id read there is garbage: its size field then announced
+   * more bytes than the chunk held, the parser waited for them FOREVER — the
+   * internal buffer grew to 5 MB, the audio track never grew again (its range
+   * stopped at 161.92 s) and the player froze on it for 110 s with no error at
+   * all. An id that is not a segment-level element means we are mid-stream:
+   * drop the bytes up to the next Cluster signature (1F 43 B6 75). */
+  var TOP_IDS = { id: { 0x1A45DFA3: 1, 0x18538067: 1, 0x114D9B74: 1, 0x1549A966: 1, 0x1654AE6B: 1,
+                        0x1C53BB6B: 1, 0x1254C367: 1, 0x1043A770: 1, 0x1941A469: 1, 0x1F43B675: 1,
+                        0xEC: 1, 0xBF: 1 } };
+  var nResync = 0;
+  function findCluster(b, o) {
+    for (var i = Math.max(0, o); i + 4 <= b.length; i++) {
+      if (b[i] === 0x1F && b[i + 1] === 0x43 && b[i + 2] === 0xB6 && b[i + 3] === 0x75) return i;
+    }
+    return -1;
+  }
+  /* returns the offset of the next Cluster (0-based) or -1; pushes a trace */
+  function resyncAt(o) {
+    var p = findCluster(buf, o);
+    if (p < 0) return -1;
+    nResync++;
+    ev.push({ t: "resync", dropped: p - o, skip: p });
+    return p;
+  }
+
   /* ---------- loop ---------- */
   function drain() {
     var o = 0;
@@ -1568,7 +1632,21 @@ function webmDemux() {
         state = "segment";                                           // no header: straight in
         continue;
       } else if (state === "segment") {
-        var id2 = rdId(buf, o); if (!id2) break;
+        var id2 = rdId(buf, o);
+        /* rdId: null means "no id here". With 4+ bytes in hand it is garbage
+         * (a leading 0x00 byte has its length marker past the 4-byte limit) and
+         * NOT a short read: waiting for more bytes there is the runaway — buf
+         * grew to 6.8 MB on the TV with the state frozen on "segment". */
+        if (!id2 && n - o < 4) break;
+        if (!id2 || !TOP_IDS.id[id2.id]) {                            // not an element: mid-stream
+          var p2 = resyncAt(o);
+          if (p2 < 0) {                                               // keep a 3-byte tail (signature)
+            if (n - o > 3) o = n - 3;
+            break;
+          }
+          o = p2;
+          continue;
+        }
         var sz2 = rdSize(buf, o + id2.len); if (!sz2) break;
         var vs2 = o + id2.len + sz2.len;
         if (id2.id === 0x18538067) { o = vs2; continue; }             // Segment: descend into it
@@ -1592,7 +1670,14 @@ function webmDemux() {
         o = vs2 + sz2.size;
       } else {                                                       // cluster
         if (o >= clusterEnd) { state = "segment"; clusterEnd = Infinity; continue; }
-        var id3 = rdId(buf, o); if (!id3) break;
+        var id3 = rdId(buf, o);
+        if (!id3 && n - o < 4) break;
+        if (!id3) {                                                   // same runaway inside a cluster
+          var p3b = resyncAt(o);
+          if (p3b < 0) { if (n - o > 3) o = n - 3; break; }
+          o = p3b;
+          continue;
+        }
         var sz3 = rdSize(buf, o + id3.len); if (!sz3) break;
         var vs3 = o + id3.len + sz3.len;
         if (id3.id === 0x1F43B675) {                                 // next cluster
@@ -1601,7 +1686,12 @@ function webmDemux() {
           o = vs3;
           continue;
         }
-        if (sz3.unknown) break;
+        if (sz3.unknown) {                                            // not a cluster child: garbage
+          var p3 = resyncAt(o);
+          if (p3 < 0) { if (n - o > 3) o = n - 3; break; }
+          o = p3;
+          continue;
+        }
         var ve3 = vs3 + sz3.size;
         if (ve3 > n) break;
         if (id3.id === 0xE7) clusterTs = uintOf(buf, vs3, ve3);
@@ -1656,7 +1746,8 @@ function webmDemux() {
       }
     },
     stat: function () {
-      return { st: state, buf: buf.length, tr: Object.keys(tracks).length, cl: clusterEnd === Infinity ? -1 : clusterEnd };
+      return { st: state, buf: buf.length, tr: Object.keys(tracks).length,
+               cl: clusterEnd === Infinity ? -1 : clusterEnd, rs: nResync };
     }
   };
 
@@ -2471,7 +2562,8 @@ class MseEmssSourceBuffer extends Ev {
     this._eot = false;
     this._tsOff = 0;
     this._mode = "segments";
-    this._segDbg = 0; this._apDbg = 0; this._bdDbg = 0;
+    this._segDbg = 0; this._apDbg = 0; this._bdDbg = 0; this._beDbg = 0;
+    this._nsN = 0; this._nsDbg = 0;      // non-mp4 demuxer: appends that produced nothing
     this._mdatFed = 0; this._mpDbg = 0;  // partial mdat: samples already fed / trace count
   }
   _emit(o) { this._ms._emit(o); }
@@ -2564,6 +2656,7 @@ class MseEmssSourceBuffer extends Ev {
     if (this._ended || this._eot) {
       this._ended = false; this._eot = false;
       if (this._ms && this._ms._state === "ended") { this._ms._state = "open"; this._ms._fire("sourceopen", {}); }
+      if (this._ms) this._ms._eosPending = false;
       if (this._reader) this._reader.resume();
       this._emit({ ev: "resume", k: this._kind });
     }
@@ -2684,6 +2777,20 @@ class MseEmssSourceBuffer extends Ev {
       this._emit({ ev: "demux-events", k: this._kind, n: evs.length,
                    s: this._backend.stat ? this._backend.stat() : null, b: hexs(u8, 16) });
     }
+    /* A non-mp4 demuxer that emits NOTHING while bytes keep coming: it is
+     * waiting for the rest of an element, or skipping what it does not recognise
+     * (the page appended mid-cluster). A silent demuxer is a track that never
+     * grows — TV 26/12: after a far seek the WebM audio stopped at 161.92 s
+     * while the page kept appending (9.8 KB, 22.9 KB, 32 KB x3, 275 B…); the
+     * video then froze at ct 161.87 for 110 s with NO anomaly at all. */
+    if (u8.length && !evs.length) {
+      this._nsN = (this._nsN | 0) + 1;
+      if ((this._nsDbg | 0) < 6 || this._nsN % 40 === 0) {
+        this._nsDbg = (this._nsDbg | 0) + 1;
+        this._emit({ ev: "demux-silent", k: this._kind, n: this._nsN, nb: u8.length,
+                     s: this._backend.stat ? this._backend.stat() : null, b: hexs(u8, 16) });
+      }
+    }
     return this._runEvents(evs, ep);
   }
 
@@ -2702,6 +2809,10 @@ class MseEmssSourceBuffer extends Ev {
    * keeps only its own (e.kind). */
   _ev(e, ep) {
     if (e.kind && e.kind !== this._kind) return;
+    if (e.t === "resync") {
+      this._emit({ ev: "demux-resync", k: this._kind, drop: e.dropped | 0 });
+      return;
+    }
     if (e.t === "init") {
       this._applyInit({
         codec: e.codec || "", codecString: e.codec || "", width: e.width | 0, height: e.height | 0,
@@ -3355,6 +3466,7 @@ class MseEmssSource extends Ev {
     this.opt = opts || {};
     this._video = video || null;          // null in install() mode: bound by video.src
     this._state = "closed";
+    this._eosPending = false;
     this._sbs = [];
     this._url = null;
     this._opened = false;
@@ -3575,9 +3687,14 @@ class MseEmssSource extends Ev {
 
   endOfStream() {
     const self = this;
-    if (this._state === "ended") return;
+    /* The page calls endOfStream() TWICE at the end of a video (TV 26/12: two
+     * `eos`, two `source-ended`). The state only becomes "ended" once the tracks
+     * are drained, so the second call used to re-arm the whole chain. */
+    if (this._state === "ended" || this._eosPending) return;
+    this._eosPending = true;
     this._emit({ ev: "eos", n: this._sbs.length });
     this._sbs.reduce((q, sb) => q.then(() => sb._end()), Promise.resolve()).then(() => {
+      self._eosPending = false;
       if (self._destroyed) return;
       self._state = "ended";
       self._emit({ ev: "source-ended" });
@@ -3637,7 +3754,10 @@ class MseEmssSource extends Ev {
         dmax: r2(s._buf.stats().maxDur),
         nx: r ? r2(r._next) : null,
         sk: r && r._pendingSeek !== null ? r2(r._pendingSeek) : null,
-        er: r ? r._errors : null
+        er: r ? r._errors : null,
+        /* non-mp4 demuxer: appends that produced nothing, and its own state */
+        ns: s._nsN | 0,
+        wst: s._backend && s._backend.stat ? s._backend.stat() : null
       });
     }
     return {

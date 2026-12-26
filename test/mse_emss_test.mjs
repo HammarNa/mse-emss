@@ -1015,6 +1015,108 @@ section("30. bufdrop-all: one duplicated frame raises nothing, a 5 s batch still
   check("the same 5 s batch re-appended does raise bufdrop-all", cnt30() === n1 + 1, evs('vec-anom').slice(-2));
 }
 
+/* ================= 31. endOfStream with a buffer deeper than maxFeedAhead =================
+ * TV 26/12: the page calls endOfStream() as soon as ITS buffered range reaches the
+ * duration — 2.4 s before the end on a 314.8 s video. `endOfTrack()` used to call
+ * appendEndOfTrack right away: frames beyond ct + maxFeedAhead were never pushed,
+ * the platform stopped at ct+2.5 and YouTube moved to the next video. The reader
+ * now drains everything that is still buffered before ending the track. */
+section("31. endOfStream with 5 s buffered ahead: everything is pushed before appendEndOfTrack");
+{
+  video.currentTime = 0;
+  const ms31 = new MS();
+  const sv31 = ms31.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const o31 = new Promise((res) => ms31.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms31);
+  await o31;
+  await ap(sv31, box('moov', VINIT));
+  await sleep(300);
+  const seg20 = cat2(box('moof', { samples: Array.from({ length: 20 }, (_, i) =>
+    ({ dts: i * 250, dur: 250, key: i === 0, n: 16 })) }), box('mdat', {}));
+  const nApp31 = appended.length;
+  await ap(sv31, seg20);
+  await sleep(250);
+  const before31 = ptsOf(appended.slice(nApp31), 'v');
+  check("before eos the reader stops at ct + 2.5 (0 .. 2.5 pushed, not the 5 s segment)",
+        before31.length === 11 && Math.abs(before31[before31.length - 1] - 2.5) < 1e-6, before31);
+  const r31 = sv31._reader;
+  check("the reader cursor stands at 2.5: the 9 frames past it are still to push",
+        Math.abs(r31._lastPts - 2.5) < 1e-6 && r31._next > 2.5 && r31._next < 2.5 + 1e-3,
+        [r31._lastPts, r31._next]);
+  const nEot31 = evs('vec-eot').length;
+  const nEos31 = evs('vec-eos').length, nEnd31 = evs('vec-sourceended').length;
+  ms31.endOfStream();
+  ms31.endOfStream();                       // the page calls it TWICE at the end of a video (TV 26/12)
+  await sleep(400);
+  const after31 = ptsOf(appended.slice(nApp31), 'v');
+  check("eos: the 9 remaining frames are pushed (0 .. 4.75, in order, no duplicate)",
+        after31.length === 20 && Math.abs(after31[after31.length - 1] - 4.75) < 1e-6
+        && new Set(after31).size === 20, after31);
+  check("a second endOfStream() while draining is ignored (one eos, one source-ended)",
+        evs('vec-eos').length === nEos31 + 1 && evs('vec-sourceended').length === nEnd31 + 1,
+        [evs('vec-eos').length - nEos31, evs('vec-sourceended').length - nEnd31]);
+  const eot31 = evs('vec-eot').slice(-1)[0];
+  check("end-of-track traced with drained = 9, after the frames",
+        evs('vec-eot').length === nEot31 + 1 && eot31 && eot31.drained === 9, eot31);
+  check("source-ended follows the drain", evs('vec-sourceended').length >= 1 && ms31.readyState === 'ended', ms31.readyState);
+
+  /* FULL back-pressure: the platform refuses beyond ct + 2.5 -> the drain waits for
+   * the clock to advance instead of ending the track on a half-pushed buffer. */
+  video.currentTime = 0;
+  fullAhead = 2.5;
+  const ms32 = new MS();
+  const sv32 = ms32.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const o32 = new Promise((res) => ms32.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms32);
+  await o32;
+  await ap(sv32, box('moov', VINIT));
+  await sleep(300);
+  const nApp32 = appended.length;
+  await ap(sv32, seg20);
+  await sleep(200);
+  check("FULL: the reader stops at 2.5 as before", ptsOf(appended.slice(nApp32), 'v').length === 11,
+        ptsOf(appended.slice(nApp32), 'v'));
+  const nEot32 = evs('vec-eot').length;
+  ms32.endOfStream();
+  await sleep(400);
+  check("FULL: the drain waits, the track is NOT ended yet",
+        evs('vec-eot').length === nEot32 && ptsOf(appended.slice(nApp32), 'v').length === 11,
+        [evs('vec-eot').length - nEot32, ptsOf(appended.slice(nApp32), 'v').length]);
+  video.currentTime = 2;
+  await sleep(400);
+  const mid32 = ptsOf(appended.slice(nApp32), 'v');
+  check("FULL: the clock advances -> the drain pushes the next frames (up to 4.5)",
+        mid32.length === 19 && Math.abs(mid32[mid32.length - 1] - 4.5) < 1e-6 && evs('vec-eot').length === nEot32, mid32);
+  video.currentTime = 4;
+  await sleep(400);
+  const end32 = ptsOf(appended.slice(nApp32), 'v');
+  const eot32 = evs('vec-eot').slice(-1)[0];
+  check("FULL: the last frame (4.75) is out and the track ends with drained = 9",
+        end32.length === 20 && eot32 && eot32.drained === 9 && evs('vec-eot').length === nEot32 + 1,
+        [end32.length, eot32]);
+  fullAhead = Infinity;
+
+  /* nothing left in the buffer: the drain pushes nothing (unchanged path) */
+  video.currentTime = 0;
+  const ms33 = new MS();
+  const sv33 = ms33.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const o33 = new Promise((res) => ms33.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms33);
+  await o33;
+  await ap(sv33, box('moov', VINIT));
+  await sleep(300);
+  const nApp33 = appended.length;
+  await ap(sv33, vseg(0, 0.25, true, 16));
+  await sleep(200);
+  const nEot33 = evs('vec-eot').length;
+  ms33.endOfStream();
+  await sleep(300);
+  const eot33 = evs('vec-eot').slice(-1)[0];
+  check("eos with nothing left: drained = 0, the frame was already pushed",
+        eot33 && eot33.drained === 0 && evs('vec-eot').length === nEot33 + 1
+        && ptsOf(appended.slice(nApp33), 'v').length === 1, eot33);
+}
+
 /* ================= 22. error in _push: the chain survives =================
  * A failed allocation (or a throwing parser) must not leave `_in` occupied forever:
  * we empty it, trace (once/s), and the next append goes through. */

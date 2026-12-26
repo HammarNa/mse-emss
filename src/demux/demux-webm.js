@@ -358,6 +358,34 @@ export function webmDemux() {
       else if (id === 0x4489) duration = floatOf(b, vs, ve) * tsScale / 1e9;
     });
   }
+  /* ---------- resync ---------- */
+  /* The page appends WebM in ARBITRARY byte chunks and after a seek the first
+   * chunk does not start on a Cluster (measured TV 26/12: 9841 bytes starting
+   * 7e bc 6d 81). An id read there is garbage: its size field then announced
+   * more bytes than the chunk held, the parser waited for them FOREVER — the
+   * internal buffer grew to 5 MB, the audio track never grew again (its range
+   * stopped at 161.92 s) and the player froze on it for 110 s with no error at
+   * all. An id that is not a segment-level element means we are mid-stream:
+   * drop the bytes up to the next Cluster signature (1F 43 B6 75). */
+  var TOP_IDS = { id: { 0x1A45DFA3: 1, 0x18538067: 1, 0x114D9B74: 1, 0x1549A966: 1, 0x1654AE6B: 1,
+                        0x1C53BB6B: 1, 0x1254C367: 1, 0x1043A770: 1, 0x1941A469: 1, 0x1F43B675: 1,
+                        0xEC: 1, 0xBF: 1 } };
+  var nResync = 0;
+  function findCluster(b, o) {
+    for (var i = Math.max(0, o); i + 4 <= b.length; i++) {
+      if (b[i] === 0x1F && b[i + 1] === 0x43 && b[i + 2] === 0xB6 && b[i + 3] === 0x75) return i;
+    }
+    return -1;
+  }
+  /* returns the offset of the next Cluster (0-based) or -1; pushes a trace */
+  function resyncAt(o) {
+    var p = findCluster(buf, o);
+    if (p < 0) return -1;
+    nResync++;
+    ev.push({ t: "resync", dropped: p - o, skip: p });
+    return p;
+  }
+
   /* ---------- loop ---------- */
   function drain() {
     var o = 0;
@@ -382,7 +410,21 @@ export function webmDemux() {
         state = "segment";                                           // no header: straight in
         continue;
       } else if (state === "segment") {
-        var id2 = rdId(buf, o); if (!id2) break;
+        var id2 = rdId(buf, o);
+        /* rdId: null means "no id here". With 4+ bytes in hand it is garbage
+         * (a leading 0x00 byte has its length marker past the 4-byte limit) and
+         * NOT a short read: waiting for more bytes there is the runaway — buf
+         * grew to 6.8 MB on the TV with the state frozen on "segment". */
+        if (!id2 && n - o < 4) break;
+        if (!id2 || !TOP_IDS.id[id2.id]) {                            // not an element: mid-stream
+          var p2 = resyncAt(o);
+          if (p2 < 0) {                                               // keep a 3-byte tail (signature)
+            if (n - o > 3) o = n - 3;
+            break;
+          }
+          o = p2;
+          continue;
+        }
         var sz2 = rdSize(buf, o + id2.len); if (!sz2) break;
         var vs2 = o + id2.len + sz2.len;
         if (id2.id === 0x18538067) { o = vs2; continue; }             // Segment: descend into it
@@ -406,7 +448,14 @@ export function webmDemux() {
         o = vs2 + sz2.size;
       } else {                                                       // cluster
         if (o >= clusterEnd) { state = "segment"; clusterEnd = Infinity; continue; }
-        var id3 = rdId(buf, o); if (!id3) break;
+        var id3 = rdId(buf, o);
+        if (!id3 && n - o < 4) break;
+        if (!id3) {                                                   // same runaway inside a cluster
+          var p3b = resyncAt(o);
+          if (p3b < 0) { if (n - o > 3) o = n - 3; break; }
+          o = p3b;
+          continue;
+        }
         var sz3 = rdSize(buf, o + id3.len); if (!sz3) break;
         var vs3 = o + id3.len + sz3.len;
         if (id3.id === 0x1F43B675) {                                 // next cluster
@@ -415,7 +464,12 @@ export function webmDemux() {
           o = vs3;
           continue;
         }
-        if (sz3.unknown) break;
+        if (sz3.unknown) {                                            // not a cluster child: garbage
+          var p3 = resyncAt(o);
+          if (p3 < 0) { if (n - o > 3) o = n - 3; break; }
+          o = p3;
+          continue;
+        }
         var ve3 = vs3 + sz3.size;
         if (ve3 > n) break;
         if (id3.id === 0xE7) clusterTs = uintOf(buf, vs3, ve3);
@@ -470,7 +524,8 @@ export function webmDemux() {
       }
     },
     stat: function () {
-      return { st: state, buf: buf.length, tr: Object.keys(tracks).length, cl: clusterEnd === Infinity ? -1 : clusterEnd };
+      return { st: state, buf: buf.length, tr: Object.keys(tracks).length,
+               cl: clusterEnd === Infinity ? -1 : clusterEnd, rs: nResync };
     }
   };
 

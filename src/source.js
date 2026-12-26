@@ -26,6 +26,7 @@ export class MseEmssSource extends Ev {
     this.opt = opts || {};
     this._video = video || null;          // null in install() mode: bound by video.src
     this._state = "closed";
+    this._eosPending = false;
     this._sbs = [];
     this._url = null;
     this._opened = false;
@@ -246,9 +247,14 @@ export class MseEmssSource extends Ev {
 
   endOfStream() {
     const self = this;
-    if (this._state === "ended") return;
+    /* The page calls endOfStream() TWICE at the end of a video (TV 26/12: two
+     * `eos`, two `source-ended`). The state only becomes "ended" once the tracks
+     * are drained, so the second call used to re-arm the whole chain. */
+    if (this._state === "ended" || this._eosPending) return;
+    this._eosPending = true;
     this._emit({ ev: "eos", n: this._sbs.length });
     this._sbs.reduce((q, sb) => q.then(() => sb._end()), Promise.resolve()).then(() => {
+      self._eosPending = false;
       if (self._destroyed) return;
       self._state = "ended";
       self._emit({ ev: "source-ended" });
@@ -308,7 +314,10 @@ export class MseEmssSource extends Ev {
         dmax: r2(s._buf.stats().maxDur),
         nx: r ? r2(r._next) : null,
         sk: r && r._pendingSeek !== null ? r2(r._pendingSeek) : null,
-        er: r ? r._errors : null
+        er: r ? r._errors : null,
+        /* non-mp4 demuxer: appends that produced nothing, and its own state */
+        ns: s._nsN | 0,
+        wst: s._backend && s._backend.stat ? s._backend.stat() : null
       });
     }
     return {

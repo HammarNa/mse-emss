@@ -71,7 +71,8 @@ export class MseEmssSourceBuffer extends Ev {
     this._eot = false;
     this._tsOff = 0;
     this._mode = "segments";
-    this._segDbg = 0; this._apDbg = 0; this._bdDbg = 0;
+    this._segDbg = 0; this._apDbg = 0; this._bdDbg = 0; this._beDbg = 0;
+    this._nsN = 0; this._nsDbg = 0;      // non-mp4 demuxer: appends that produced nothing
     this._mdatFed = 0; this._mpDbg = 0;  // partial mdat: samples already fed / trace count
   }
   _emit(o) { this._ms._emit(o); }
@@ -164,6 +165,7 @@ export class MseEmssSourceBuffer extends Ev {
     if (this._ended || this._eot) {
       this._ended = false; this._eot = false;
       if (this._ms && this._ms._state === "ended") { this._ms._state = "open"; this._ms._fire("sourceopen", {}); }
+      if (this._ms) this._ms._eosPending = false;
       if (this._reader) this._reader.resume();
       this._emit({ ev: "resume", k: this._kind });
     }
@@ -284,6 +286,20 @@ export class MseEmssSourceBuffer extends Ev {
       this._emit({ ev: "demux-events", k: this._kind, n: evs.length,
                    s: this._backend.stat ? this._backend.stat() : null, b: hexs(u8, 16) });
     }
+    /* A non-mp4 demuxer that emits NOTHING while bytes keep coming: it is
+     * waiting for the rest of an element, or skipping what it does not recognise
+     * (the page appended mid-cluster). A silent demuxer is a track that never
+     * grows — TV 26/12: after a far seek the WebM audio stopped at 161.92 s
+     * while the page kept appending (9.8 KB, 22.9 KB, 32 KB x3, 275 B…); the
+     * video then froze at ct 161.87 for 110 s with NO anomaly at all. */
+    if (u8.length && !evs.length) {
+      this._nsN = (this._nsN | 0) + 1;
+      if ((this._nsDbg | 0) < 6 || this._nsN % 40 === 0) {
+        this._nsDbg = (this._nsDbg | 0) + 1;
+        this._emit({ ev: "demux-silent", k: this._kind, n: this._nsN, nb: u8.length,
+                     s: this._backend.stat ? this._backend.stat() : null, b: hexs(u8, 16) });
+      }
+    }
     return this._runEvents(evs, ep);
   }
 
@@ -302,6 +318,10 @@ export class MseEmssSourceBuffer extends Ev {
    * keeps only its own (e.kind). */
   _ev(e, ep) {
     if (e.kind && e.kind !== this._kind) return;
+    if (e.t === "resync") {
+      this._emit({ ev: "demux-resync", k: this._kind, drop: e.dropped | 0 });
+      return;
+    }
     if (e.t === "init") {
       this._applyInit({
         codec: e.codec || "", codecString: e.codec || "", width: e.width | 0, height: e.height | 0,
