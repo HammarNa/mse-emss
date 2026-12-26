@@ -97,6 +97,7 @@ const EVMAP = {
   'source-open': 'vec-sourceopen', 'emss-open': 'vec-emss-open',
   'source-open-error': 'vec-emss-open-err', 'sb-add': 'vec-sb', 'url-created': 'vec-url',
   'source-destroy': 'vec-destroy', 'eos': 'vec-eos', 'source-ended': 'vec-sourceended',
+  'eos-at': 'vec-eos-at',
   'resume': 'vec-resume', 'append': 'vec-ap', 'append-type-error': 'vec-aptype',
   'push-error': 'vec-err', 'reset': 'vec-reset', 'abort': 'vec-abort', 'remove': 'vec-rm',
   'change-type': 'vec-changeType', 'timestamp-offset': 'vec-tsoff', 'mode': 'vec-mode',
@@ -1059,6 +1060,10 @@ section("31. endOfStream with 5 s buffered ahead: everything is pushed before ap
   check("end-of-track traced with drained = 9, after the frames",
         evs('vec-eot').length === nEot31 + 1 && eot31 && eot31.drained === 9, eot31);
   check("source-ended follows the drain", evs('vec-sourceended').length >= 1 && ms31.readyState === 'ended', ms31.readyState);
+  const eat31 = evs('vec-eos-at').slice(-1)[0];
+  check("eos-at traced: the track ends at 5.0 s (20 frames of 0.25 s)",
+        !!eat31 && eat31.b.length === 1 && eat31.b[0].k === 'v'
+        && Math.abs(eat31.b[0].end - 5) < 0.02, eat31);
 
   /* FULL back-pressure: the platform refuses beyond ct + 2.5 -> the drain waits for
    * the clock to advance instead of ending the track on a half-pushed buffer. */
@@ -1115,6 +1120,48 @@ section("31. endOfStream with 5 s buffered ahead: everything is pushed before ap
   check("eos with nothing left: drained = 0, the frame was already pushed",
         eot33 && eot33.drained === 0 && evs('vec-eot').length === nEot33 + 1
         && ptsOf(appended.slice(nApp33), 'v').length === 1, eot33);
+}
+
+/* ================= 32. seek 0.2 ms before the video key =================
+ * TV 26/12: seek to 157.4 -> align on the video key 154.3212 -> the element reports
+ * 154.321 (rounded), i.e. 0.2 ms BEFORE the key. covers(154.321) was false, so the
+ * coordinator waited `seekNudgeMs` (2 s) before nudging: 2 s of the 5-6 s a far seek
+ * costs, traced by coord-wait cov:[{a:1},{v:0}]. The audio already covered it. */
+section("32. seek 0.2 ms before the video key: nudge at once, no seekNudgeMs wait");
+{
+  video.currentTime = 0;
+  const ms32 = new MS();
+  const sv32 = ms32.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const sa32 = ms32.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  const o32 = new Promise((res) => ms32.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms32);
+  await o32;
+  await ap(sv32, box('moov', VINIT));
+  await ap(sa32, box('moov', AINIT));
+  await sleep(400);
+  /* a GOP on video from the key 20.0002, audio frames covering 20.0 */
+  await ap(sv32, vseg(20.0002, 0.5, true), vseg(20.5002, 0.5, false), vseg(21.0002, 0.5, false));
+  await ap(sa32, aseg(19.5, 0.5), aseg(20, 0.5), aseg(20.5, 0.5), aseg(21, 0.5));
+  await sleep(200);
+  const nApp32 = appended.length, nW32 = evs('coord-wait').length;
+  await platformSeek('v', 20, 3);                        // the platform reports the seek ROUNDED
+  await platformSeek('a', 20, 3);
+  await sleep(500);                                      // < seekNudgeMs (2000 ms)
+  const v32 = appended.slice(nApp32).filter((p) => p.k === 'v');
+  check("no coord-wait: the video covers the target with the 20 ms slack",
+        evs('coord-wait').length === nW32, evs('coord-wait').slice(nW32));
+  check("within 500 ms (not after seekNudgeMs = 2 s) the video restarts on the key at 20.0002",
+        v32.length >= 1 && Math.abs(v32[0].pts - 20.0002) < 0.005, v32.map((p) => p.pts));
+  check("the reader placed its cursor on the key (refill at 20.0002, no longer pending)",
+        sv32._reader._pendingSeek === null && Math.abs(sv32._reader._refillAt - 20.0002) < 0.005,
+        [sv32._reader._pendingSeek, sv32._reader._refillAt]);
+  /* sanity: a target far from any buffered data still waits (nothing to serve) */
+  await platformSeek('v', 300, 4);
+  await platformSeek('a', 300, 4);
+  await sleep(400);
+  check("300 s away from any buffered data: still waiting for the page (nothing pushed)",
+        appended.slice(nApp32).filter((p) => p.sess === 4).length === 0,
+        appended.slice(nApp32).filter((p) => p.sess === 4).map((p) => p.pts));
 }
 
 /* ================= 22. error in _push: the chain survives =================

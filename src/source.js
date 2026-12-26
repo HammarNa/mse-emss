@@ -38,6 +38,7 @@ export class MseEmssSource extends Ev {
     this._cT = null; this._cP = null; this._cAt = 0;   // last resume point decided
     this._cWKey = null; this._cWAt = 0; this._cWN = 0;  // forward nudges
     this._cAN = 0; this._afN = 0;                        // alignments
+    this._cWT = null;                                    // target traced in coord-wait
     this._cMark = null; this._cMarkAt = 0; this._skipAt = 0; this._skipN = 0;
     this._iv = null;
     this._anomC = {}; this._anomN = 0;
@@ -257,6 +258,17 @@ export class MseEmssSource extends Ev {
       self._eosPending = false;
       if (self._destroyed) return;
       self._state = "ended";
+      /* Where each track really ends. endOfStream() comes when the page sees the
+       * duration covered, but a track may stop earlier — TV 26/12: video ended at
+       * 314.80, audio at 309.72, so the last 5 s played silent (the page never
+       * appended the audio tail after its own endOfStream). */
+      const at = [];
+      for (let i = 0; i < self._sbs.length; i++) {
+        const st = self._sbs[i]._buf.stats();
+        at.push({ k: self._sbs[i]._kind, end: st.end === null ? null : r2(st.end) });
+      }
+      const v = self._videoOf();
+      self._emit({ ev: "eos-at", b: at, dur: v && isFinite(v.duration) ? r2(v.duration) : null });
       self._emit({ ev: "source-ended" });
       self._fire("sourceended", {});
     });

@@ -3239,10 +3239,17 @@ function coordSeek(src, ct) {
   }
   if (target === null) return;
   let covered = true, someCovered = false, vCovers = false;
+  /* The platform hands the seek time back ROUNDED (TV 26/12: the align target was
+   * a video key at 154.3212, the element reported 154.321): the buffer then does
+   * not "cover" the target, which is 0.2 ms BEFORE a key frame that is right
+   * there. Waiting seekNudgeMs (2 s) for a race of rounding is a 2 s stall on
+   * every far seek. A frame starting within COV_SLACK of the target is the answer
+   * the page would never bring more precisely. */
+  const COV_SLACK = 0.02;
   for (i = 0; i < sbs.length; i++) {
     const s3 = sbs[i];
     if (!s3._reader) continue;
-    if (s3._buf && s3._buf.covers(target)) {
+    if (s3._buf && (s3._buf.covers(target) || s3._buf.covers(target + COV_SLACK))) {
       someCovered = true;
       if (s3._kind === "v") vCovers = true;
     } else covered = false;
@@ -3283,7 +3290,21 @@ function coordSeek(src, ct) {
     if (Date.now() - at >= lim2) coordPlain(src, target);
     return;
   }
-  if (!covered && Date.now() - at < seekNudgeMs) return;   // the page brings the target
+  if (!covered && Date.now() - at < seekNudgeMs) {
+    /* Waiting for the page to bring the target. Traced once per target with the
+     * track(s) that miss it: TV 26/12 a far seek sat here 2 s with
+     * cov:[{a:1},{v:0}] — the video buffer missed the target by a rounding (see
+     * COV_SLACK above), and when nobody covers it really is the page's turn. */
+    if (src._cWT !== target) {
+      src._cWT = target;
+      const cov = [];
+      for (i = 0; i < sbs.length; i++)
+        if (sbs[i]._reader && sbs[i]._buf) cov.push({ k: sbs[i]._kind, c: sbs[i]._buf.covers(target) ? 1 : 0 });
+      src._emit({ ev: "coord-wait", tt: r2(target), ms: Date.now() - at, cov: cov });
+    }
+    return;                                          // the page brings the target
+  }
+  src._cWT = null;
   const moved = Math.abs(P - ct) > 0.05;
   const mayWrite = moved && !(src._cWKey === target && Date.now() - (src._cWAt || 0) < 2500);
   if (known) {
@@ -3478,6 +3499,7 @@ class MseEmssSource extends Ev {
     this._cT = null; this._cP = null; this._cAt = 0;   // last resume point decided
     this._cWKey = null; this._cWAt = 0; this._cWN = 0;  // forward nudges
     this._cAN = 0; this._afN = 0;                        // alignments
+    this._cWT = null;                                    // target traced in coord-wait
     this._cMark = null; this._cMarkAt = 0; this._skipAt = 0; this._skipN = 0;
     this._iv = null;
     this._anomC = {}; this._anomN = 0;
@@ -3697,6 +3719,17 @@ class MseEmssSource extends Ev {
       self._eosPending = false;
       if (self._destroyed) return;
       self._state = "ended";
+      /* Where each track really ends. endOfStream() comes when the page sees the
+       * duration covered, but a track may stop earlier — TV 26/12: video ended at
+       * 314.80, audio at 309.72, so the last 5 s played silent (the page never
+       * appended the audio tail after its own endOfStream). */
+      const at = [];
+      for (let i = 0; i < self._sbs.length; i++) {
+        const st = self._sbs[i]._buf.stats();
+        at.push({ k: self._sbs[i]._kind, end: st.end === null ? null : r2(st.end) });
+      }
+      const v = self._videoOf();
+      self._emit({ ev: "eos-at", b: at, dur: v && isFinite(v.duration) ? r2(v.duration) : null });
       self._emit({ ev: "source-ended" });
       self._fire("sourceended", {});
     });
