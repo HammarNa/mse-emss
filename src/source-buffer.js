@@ -14,12 +14,17 @@ import { Ev } from "./events.js";
 import { EmssFrameBuffer } from "./buffer.js";
 import { EmssTrackReader } from "./reader.js";
 import { probe, createDemux } from "./demux/mediademux.js";
-import { parseInit, parseSegment, avcCToAnnexB, avccToAnnexB } from "./demux/mp4demux.js";
+import { parseInit, parseSegment, parseMoofSamples, avcCToAnnexB, avccToAnnexB } from "./demux/mp4demux.js";
 import { isTypeSupported } from "./capabilities.js";
 import { numOf, keepBehindOf, keepAheadOf, quotaOf } from "./options.js";
 
 const r2 = (x) => Math.round((+x || 0) * 100) / 100;
 const errstr = (e) => String((e && e.message) || e).slice(0, 160);
+/*@dev*/
+/* dev: per-step wall time of the append path (ms), read by diag.js (window.__mseMs.step). */
+function __now() { return (typeof performance !== "undefined" && performance.now) ? performance.now() : 0; }
+function __step(n, ms) { try { const A = globalThis.__mseMs; if (A && A.step) A.step[n] += ms; } catch (e) {} }
+/*@/dev*/
 function cat(a, b) {
   if (!a || !a.length) return b;
   if (!b || !b.length) return a;
@@ -41,7 +46,8 @@ function codecOf(mime) {
 function demuxOf(ms) {
   if (ms._demux) return ms._demux;
   const d = ms.opt && ms.opt.demux;
-  ms._demux = d || { probe, createDemux, parseInit, parseSegment, avcCToAnnexB, avccToAnnexB };
+  ms._demux = d || { probe, createDemux, parseInit, parseSegment, parseMoof: parseMoofSamples,
+                     avcCToAnnexB, avccToAnnexB };
   return ms._demux;
 }
 /* Reader events that also count as anomalies (kept in the source counters). */
@@ -57,10 +63,15 @@ export class MseEmssSourceBuffer extends Ev {
     this._ms = ms;
     this._mime = mime;
     this._kind = /^audio\//i.test(mime) ? "a" : "v";
-    this._buf = new EmssFrameBuffer();   // coded frames (see buffer.js)
+    this._buf = new EmssFrameBuffer({ onDrop: (f) => this._releaseArena(f) });   // coded frames (see buffer.js)
+    this._arenaPool = [];                // segment buffers back from the frames (see _newArena)
+    this._ar = null;                     // segment arena being filled (moof at 0)
+    this._arTbl = null;                  // its moof table
     this._reader = null;                 // EmssTrackReader (see reader.js)
     this._in = new Uint8Array(0);        // bytes waiting for a complete box
+    this._inCap = null;                  // capacity buffer of `_in` (2x growth, see _inAdd)
     this._moof = null;                   // moof waiting for its mdat
+    this._moofTbl = null;                // sample table of `_moof` (parseMoof, once)
     this._chain = Promise.resolve();
     this._updating = false;
     this._pending = 0;                   // appends queued
@@ -161,6 +172,7 @@ export class MseEmssSourceBuffer extends Ev {
       throw new TypeError("appendBuffer: ArrayBuffer expected");
     }
     const self = this;
+    /*@dev*/ const __t0 = (typeof performance !== "undefined" && performance.now) ? performance.now() : 0; /*@/dev*/
     /* Re-append after endOfStream: the stream resumes (MSE contract — the state
      * returns to 'open'), otherwise _ended/_eot block the rest. */
     if (this._ended || this._eot) {
@@ -187,13 +199,15 @@ export class MseEmssSourceBuffer extends Ev {
     this._chain = this._chain.then(() => {
       /* Bytes appended BEFORE the reset (seek/abort) belong to the abandoned stream. */
       if (self._epoch !== ep) return null;
+      /*@dev*/ const __w0 = __now(); const __wr = self._push(u8); __step("push", __now() - __w0); return __wr; /*@/dev*/
       return self._push(u8);
     }).catch((e) => {
       /* An error here (allocation, parsing) must NEVER kill the track: the
        * abandoned bytes are dropped, `_in` and `_moof` emptied, and the resync of
        * _pushMp4 finds the next box. Traced once per second. */
       const inb = self._in ? self._in.length : 0, mo = !!self._moof;
-      try { self._in = new Uint8Array(0); self._moof = null; } catch (e2) {}
+      try { self._in = new Uint8Array(0); self._inCap = null; self._moof = null; self._moofTbl = null;
+            self._ar = null; self._arTbl = null; } catch (e2) {}
       self._errN = (self._errN | 0) + 1;
       const now = Date.now();
       if (!self._errAt || now - self._errAt > 1000) {
@@ -202,6 +216,7 @@ export class MseEmssSourceBuffer extends Ev {
       }
       self._anom("push-error", { k: self._kind, m: errstr(e), inb: inb });
     }).then(() => {
+      /*@dev*/ try { const A = globalThis.__mseMs; if (A && A.append) { A.append.ms += (performance.now() - __t0); A.append.n++; A.append.bytes += u8.length; } } catch (e) {} /*@/dev*/
       self._pending = Math.max(0, (self._pending | 0) - 1);
       if (self._pending) return;
       self._updating = false;
@@ -215,7 +230,10 @@ export class MseEmssSourceBuffer extends Ev {
   _reset(why) {
     this._epoch++;
     this._in = new Uint8Array(0);
+    this._inCap = null;
     this._moof = null;
+    this._moofTbl = null;
+    this._ar = null; this._arTbl = null;   // frames keep their arena; this one is abandoned
     this._probeBuf = null;
     if (this._backend && typeof this._backend.reset === "function") {
       try { this._backend.reset(); } catch (e) {}
@@ -335,9 +353,52 @@ export class MseEmssSourceBuffer extends Ev {
   }
   /* MP4 reassembler: players append in 32-64 KB chunks that cut boxes anywhere.
    * A box is only handed over when complete. */
+  /* `_in` grows by doubling: appending a chunk never copies what is already
+   * there (a 4K mdat arrives in ~20 appends of ~1 MB: cat() copied the whole
+   * pending box on every append — TV 27/12, see parseMoofSamples). */
+  _inAdd(u8) {
+    const cur = this._in;
+    let cap = this._inCap;
+    const same = !!(cap && cur.buffer === cap.buffer);
+    let start = same ? (cur.byteOffset - cap.byteOffset) : 0;
+    const n = cur.length, need = n + u8.length;
+    if (same && n === 0) start = 0;               // empty: reuse the buffer from the front
+    if (!same || start + need > cap.length) {
+      const size = Math.max(need * 2, 65536);
+      const nb = new Uint8Array(size);
+      if (n) nb.set(cur, 0);
+      this._inCap = cap = nb;
+      start = 0;
+    }
+    cap.set(u8, start + n);
+    this._in = cap.subarray(start, start + need);
+  }
+  /* Drop the first `off` bytes of `_in` (a view on the capacity buffer: no copy). */
+  _inDrop(off) {
+    if (off <= 0) return;
+    if (!this._inCap || this._in.buffer !== this._inCap.buffer) { this._in = this._in.slice(off); return; }
+    const cur = this._in;
+    this._in = off >= cur.length ? cur.subarray(cur.length) : cur.subarray(off);
+  }
   _pushMp4(u8, ep) {
     if (ep === undefined) ep = this._epoch;
-    this._in = cat(this._in, u8);
+    /* The announced mdat is being filled into its arena: the bytes go straight
+     * into it (no _in accumulation, no per-frame copy); whatever follows the
+     * end of that mdat in `u8` is left to the normal path. */
+    if (this._ar) {
+      const rest = this._fillArena(u8, ep);
+      if (!rest || !rest.length) return null;
+      u8 = rest;
+    }
+    /* whole segment in one append (the 2160p shape): straight into an arena */
+    const w = this._wholeSegment(u8, ep);
+    if (w !== undefined) {
+      if (!w || !w.length) return null;
+      u8 = w;
+    }
+    /*@dev*/ const __a0 = __now(); /*@/dev*/
+    this._inAdd(u8);
+    /*@dev*/ __step("add", __now() - __a0); /*@/dev*/
     let off = 0;
     const work = [];
     let dropped = 0, nres = 0;
@@ -351,7 +412,7 @@ export class MseEmssSourceBuffer extends Ev {
            * out of the bytes already there (a reader that waits for the whole box
            * shows nothing to the player, which then stops appending: measured TV
            * 25/12, a 28.6 MB mdat stopped at 18.2 MB -> zero frames, frozen). */
-          if (h.type === "mdat" && this._moof) part = { hdr: h.hl };
+          if (h.type === "mdat" && this._moof) part = { hdr: h.hl, size: h.size };
           break;
         }
         work.push({ type: h.type, bytes: this._in.subarray(off, off + h.size) });
@@ -378,7 +439,7 @@ export class MseEmssSourceBuffer extends Ev {
                    head: hexs(this._in, 16) });
       this._anom("resync", { k: this._kind, drop: dropped });
     }
-    if (off > 0) this._in = this._in.slice(off);
+    if (off > 0) this._inDrop(off);
     /* `_in` never grows without end: when what remains does NOT begin with a
      * plausible header and exceeds RESYNC_W, keep only the tail. A valid but
      * incomplete header is kept (box in progress). */
@@ -395,7 +456,7 @@ export class MseEmssSourceBuffer extends Ev {
       this._emit({ ev: "resync", k: this._kind, drop: d, hard: 1, moof: !!this._moof,
                    ep: this._epoch, type: hh && printable4(hh.type) ? hh.type : "",
                    size: hh ? hh.size : -1, head: hexs(this._in, 24) });
-      this._in = this._in.slice(d);
+      this._inDrop(d);
       this._anom("resync", { k: this._kind, drop: d, hard: 1 });
     }
     for (let i = 0; i < work.length; i++) {
@@ -404,21 +465,161 @@ export class MseEmssSourceBuffer extends Ev {
     }
     /* the partial mdat starts at 0 of `_in` now (the boxes before it were sliced
      * off): feed the samples whose data is complete. */
-    if (part && !this._ms._destroyed && this._epoch === ep) return this._partialMdat(part.hdr, ep);
+    if (part && !this._ms._destroyed && this._epoch === ep) {
+      const a = this._arenaStart(part);
+      if (a) return this._partialArena(ep);
+      return this._partialMdat(part.hdr, ep);
+    }
+    return null;
+  }
+
+  /* ---- segment arenas ------------------------------------------------------
+   * A frame's data is a VIEW into one buffer holding [moof][mdat] for the whole
+   * segment, instead of a copy per frame. Measured on the TV 27/12 (2160p60
+   * HDR): an append of 20 MB spent 164 ms of the renderer thread in
+   * Uint8Array.slice() per frame (90 fresh allocations, ~0.1 GB/s) — one 200 ms
+   * long task every 1.4 s, fps 45-50; the same bytes memcpy'ed into a recycled
+   * buffer cost ~20 ms. The arena goes back to `_arenaPool` when the last frame
+   * pointing into it leaves the buffer (buffer.js onDrop -> _releaseArena). */
+  _newArena(size) {
+    const pool = this._arenaPool;
+    let best = -1;
+    for (let i = 0; i < pool.length; i++)
+      if (pool[i].length >= size && (best < 0 || pool[i].length < pool[best].length)) best = i;
+    if (best >= 0) { const b = pool.splice(best, 1)[0]; return { buf: b, n: 0, fill: 0, end: size }; }
+    pool.length = 0;                  // none fits: they would only clog the pool
+    return { buf: new Uint8Array(size), n: 0, fill: 0, end: size };
+  }
+  _releaseArena(f) {
+    const a = f && f.arena;
+    if (!a) return;
+    f.arena = null;
+    if (a.n > 0 && --a.n === 0 && a.buf) {
+      const pool = this._arenaPool, b = a.buf;
+      if (b.length <= ARENA_MAX) {
+        if (pool.length < ARENA_POOL) pool.push(b);
+        else {
+          /* full: keep the bigger one (segments vary 14-21 MB in 4K) */
+          let sm = 0;
+          for (let i = 1; i < pool.length; i++) if (pool[i].length < pool[sm].length) sm = i;
+          if (b.length > pool[sm].length) pool[sm] = b;
+        }
+      }
+      a.buf = null;
+    }
+  }
+  /* The mdat announced (part.size) arrives in pieces and its moof is in hand:
+   * take an arena of the exact size, copy [moof][bytes received so far] into it
+   * and let the next appends fill it (null = not applicable, old path). */
+  _arenaStart(part) {
+    const moof = this._moof;
+    if (!moof || !part || !(part.size > 0) || part.size > ARENA_MAX) return null;
+    const D = demuxOf(this._ms);
+    if (!D.parseMoof) return null;                 // custom demux: historical path
+    if (!this._moofTbl) {
+      /*@dev*/ const __m0 = __now(); /*@/dev*/
+      const t = D.parseMoof(moof);
+      /*@dev*/ __step("moof", __now() - __m0); /*@/dev*/
+      if (t.error) return null;
+      this._moofTbl = t;
+    }
+    const moofLen = moof.length, got = Math.min(this._in.length, part.size);
+    /*@dev*/ const __a0 = __now(); /*@/dev*/
+    const a = this._newArena(moofLen + part.size);
+    a.buf.set(moof, 0);
+    if (got > 0) a.buf.set(this._in.subarray(0, got), moofLen);
+    /*@dev*/ __step("ar", __now() - __a0); /*@/dev*/
+    a.fill = moofLen + got;
+    a.moofLen = moofLen;
+    this._ar = a; this._arTbl = this._moofTbl;
+    this._moof = null; this._moofTbl = null;
+    /* `_in` is free again. Keep its capacity buffer only when it is SMALL (the
+       moof-sized one, reused by every segment): a big one would sit there for
+       nothing now that the mdat lives in the arena (measured TV 27/12: keeping a
+       20 MB `_inCap` cost 40 MB of RSS). */
+    if (this._inCap && this._inCap.length > 1048576) { this._inCap = null; this._in = new Uint8Array(0); }
+    else this._in = this._in.subarray(this._in.length);
+    return a;
+  }
+  /* Fast path for a segment that arrives in ONE append (2160p60: 16-30 MB in a
+   * single appendBuffer): copy [moof][mdat] straight into an arena — one memcpy
+   * instead of two (_in, then the arena). Returns the bytes after the segment,
+   * `null` when it does not apply (caller falls back to the normal path). */
+  _wholeSegment(u8, ep) {
+    if (this._in.length || u8.length < 16) return undefined;
+    const h1 = boxHdr(u8, 0);
+    if (!h1 || h1.type !== "moof" || h1.size < 8 || h1.size > u8.length) return undefined;
+    const o2 = h1.size;
+    if (o2 + 8 > u8.length) return undefined;
+    const h2 = boxHdr(u8, o2);
+    if (!h2 || h2.type !== "mdat" || h2.size < 8 || o2 + h2.size > u8.length) return undefined;
+    const D = demuxOf(this._ms);
+    if (!D.parseMoof) return undefined;
+    const moof = u8.subarray(0, o2);
+    /*@dev*/ const __m0 = __now(); /*@/dev*/
+    const tbl = D.parseMoof(moof);
+    /*@dev*/ __step("moof", __now() - __m0); /*@/dev*/
+    if (tbl.error) return undefined;
+    const total = o2 + h2.size;
+    /*@dev*/ const __a0 = __now(); /*@/dev*/
+    const a = this._newArena(total);
+    a.buf.set(u8.subarray(0, total), 0);
+    a.fill = a.end = total;
+    /*@dev*/ __step("ar", __now() - __a0); /*@/dev*/
+    this._arenaFeed(tbl, a, ep, true);
+    return total < u8.length ? u8.subarray(total) : null;
+  }
+  /* Bytes of the announced mdat: copy what fits into the arena, feed the samples
+   * that became complete; returns what is left of `u8` once the mdat is closed. */
+  _fillArena(u8, ep) {
+    const a = this._ar;
+    const take = Math.min(a.end - a.fill, u8.length);
+    /*@dev*/ const __a0 = __now(); /*@/dev*/
+    if (take > 0) { a.buf.set(u8.subarray(0, take), a.fill); a.fill += take; }
+    /*@dev*/ __step("ar", __now() - __a0); /*@/dev*/
+    if (a.fill >= a.end) {                          // mdat complete: last samples
+      const tbl = this._arTbl;
+      this._ar = null; this._arTbl = null;
+      this._arenaFeed(tbl, a, ep, true);
+      return take < u8.length ? u8.subarray(take) : null;
+    }
+    this._partialArena(ep);
+    return take < u8.length ? u8.subarray(take) : null;
+  }
+  _partialArena(ep) {
+    const a = this._ar;
+    if (!a || this._epoch !== ep) return null;
+    this._feedTbl(this._arTbl, a.buf, 0, a.fill, ep, true, a);
     return null;
   }
 
   _box(type, bytes, ep) {
     if (type === "moov") return this._init(bytes);
-    if (type === "moof") { this._moof = bytes; return; }
+    /* the moof is copied (a few KB): `bytes` is a view on `_in`, which is reused */
+    if (type === "moof") {
+      if (this._moof) this._mdatFed = 0;         // previous moof never got its mdat
+      this._moof = bytes.slice(); this._moofTbl = null; return;
+    }
     if (type === "mdat") {
       if (!this._moof) {
         this._emit({ ev: "no-moof", k: this._kind });
         this._anom("no-moof", { k: this._kind });
         return;
       }
-      const seg = cat(this._moof, bytes);        // moof at offset 0 (dataOffset relative to the moof)
-      this._moof = null;
+      const moof = this._moof, tbl = this._moofTbl;
+      this._moof = null; this._moofTbl = null;
+      /* Table path (built-in mp4 demux): the samples are cut where they lie —
+       * no copy of the segment (see _feedTbl). A custom demux keeps the
+       * historical concatenation. */
+      const D = demuxOf(this._ms);
+      if (tbl) return this._segmentTbl(tbl, moof, bytes, ep);
+      if (D.parseMoof) {
+        /*@dev*/ const __m0 = __now(); /*@/dev*/
+        const t = D.parseMoof(moof);
+        /*@dev*/ __step("moof", __now() - __m0); /*@/dev*/
+        if (!t.error) return this._segmentTbl(t, moof, bytes, ep);
+      }
+      const seg = cat(moof, bytes);              // moof at offset 0 (dataOffset relative to the moof)
       return this._segment(seg, ep);
     }
     return;                                    // ftyp, styp, sidx, ssix, prft, emsg, free, skip…
@@ -524,12 +725,87 @@ export class MseEmssSourceBuffer extends Ev {
    * sample whose data runs past them `trunc`). The complete ones are fed now,
    * the rest waits in `_in` for the next append; when the box is complete
    * `_segment` feeds only the remainder (`_mdatFed`). */
+  /* Samples of a moof table that are complete in `src` (the mdat box as received;
+   * `total` = length of the moof + bytes in hand): `_mdatFed` = how many the
+   * partial path already handed over, only the rest is fed. The data are views on
+   * `src` and _feed() copies each frame (a frame must not pin the segment). */
+  _feedTbl(tbl, src, base, total, ep, part, arena) {
+    const samples = tbl.samples || [];
+    let k = 0;
+    while (k < samples.length && samples[k].off - base + samples[k].size <= total) k++;
+    const fed = this._mdatFed | 0;
+    if (k <= fed) return 0;
+    this._mdatFed = k;
+    if (part && this._mpDbg < 6) {
+      this._mpDbg++;
+      this._emit({ ev: "mdat-part", k: this._kind, got: k, of: samples.length, avail: total - base });
+    }
+    const out = new Array(k - fed);
+    for (let i = fed; i < k; i++) {
+      const s = samples[i], o = s.off - base;
+      const f = { dts: s.dts, dur: s.dur, key: s.key, data: src.subarray(o, o + s.size) };
+      if (arena) f.arena = arena;                 // a view: the arena keeps the bytes
+      out[i - fed] = f;
+    }
+    if (arena) arena.n += out.length;
+    this._feed(out, this._timescale || 1, ep, !!arena);
+    return k;
+  }
+  /* Feed a segment that lives in an arena ([moof][mdat] at 0): the samples
+   * `_mdatFed` does not cover yet are cut where they lie. */
+  _arenaFeed(tbl, a, ep, done) {
+    const samples = tbl.samples || [];
+    if (done && this._segDbg < 4) {               // first 4 segments of the epoch
+      this._segDbg++;
+      const s0 = samples[0];
+      this._emit({ ev: "segment", k: this._kind, n: samples.length, ep: this._epoch,
+                   t0: s0 ? r2(s0.dts / (this._timescale || 1)) : null, key: s0 ? !!s0.key : null });
+    }
+    this._feedTbl(tbl, a.buf, 0, a.fill, ep, !done, a);
+    if (done) this._mdatFed = 0;
+    return null;
+  }
+  /* A complete segment in one append: [moof][mdat] is copied once into an arena
+   * from the pool (one memcpy, no per-frame allocation) and fed from there. */
+  _segmentTbl(tbl, moof, bytes, ep) {
+    const moofLen = moof ? moof.length : 0;
+    const a = this._newArena(moofLen + bytes.length);
+    if (moof) a.buf.set(moof, 0);
+    a.buf.set(bytes, moofLen);
+    a.fill = a.end = moofLen + bytes.length;
+    return this._arenaFeed(tbl, a, ep, true);
+  }
   _partialMdat(hdr, ep) {
     if (this._epoch !== ep || !this._moof) return null;
     const avail = this._in.length;
     if (avail <= hdr) return null;                 // header alone: no payload yet
+    const D = demuxOf(this._ms);
+    /* Built-in mp4 demux: the moof table is read ONCE (moof and mdat lengths are
+     * announced in the moof), and the complete samples are cut straight out of
+     * `_in` — no concatenation, no re-parse per append (TV 27/12: a 17 MB mdat
+     * in ~20 pieces cost 2.6 cores of WebView in 2160p60 HDR). */
+    if (D.parseMoof) {
+      if (!this._moofTbl) {
+        /*@dev*/ const __m0 = __now(); /*@/dev*/
+        const t = D.parseMoof(this._moof);
+        /*@dev*/ __step("moof", __now() - __m0); /*@/dev*/
+        if (t.error) {
+          if (this._mpDbg < 6) {
+            this._mpDbg++;
+            this._emit({ ev: "segment-error", k: this._kind, m: t.error, part: 1 });
+            this._anom("seg-err", { k: this._kind, m: t.error });
+          }
+          this._moofTbl = { samples: [], bad: 1 };
+          return null;
+        }
+        this._moofTbl = t;
+      }
+      if (this._moofTbl.bad) return null;
+      this._feedTbl(this._moofTbl, this._in, this._moof.length, this._moof.length + avail, ep, true);
+      return null;
+    }
     const seg = cat(this._moof, this._in);         // moof at 0, then the mdat box as received
-    const r = demuxOf(this._ms).parseSegment(seg);
+    const r = D.parseSegment(seg);
     if (r.error) {
       this._emit({ ev: "segment-error", k: this._kind, m: r.error, part: 1 });
       this._anom("seg-err", { k: this._kind, m: r.error });
@@ -554,7 +830,7 @@ export class MseEmssSourceBuffer extends Ev {
    * of the clock, and the overlap / append-window / timestampOffset rules are
    * the buffer's. The timeline is the MEDIA one, taken as it comes: the player
    * commands (its clock is the reference), nothing is rebased. */
-  _feed(samples, ts, ep) {
+  _feed(samples, ts, ep, owned) {
     if (!samples || !samples.length) return null;
     if (this._ms._destroyed || this._epoch !== ep) return null;
     if (!this._segOnce) {
@@ -563,22 +839,28 @@ export class MseEmssSourceBuffer extends Ev {
                    t0: r2(samples[0].dts / ts), dur: r2(samples[0].dur / ts), key: !!samples[0].key });
     }
     const out = [];
+    /*@dev*/ const __f0 = __now(); /*@/dev*/
     for (let i = 0; i < samples.length; i++) {
       const sm = samples[i];
       let pts = sm.dts / ts;
       if (pts < 0) pts = 0;                      // audio pre-roll: the platform dislikes PTS < 0
-      /* COPY the frame: `sm.data` is a view on the segment buffer (moof+mdat, up
-       * to 16 MB in 4K). While one frame of the segment is kept, the whole parent
-       * stays pinned -> "Array buffer allocation failed" (TV 24/12). */
+      /* `owned`: the data is a view into an ARENA (one buffer for the segment,
+       * released when its last frame goes: see _newArena) — no copy. Otherwise
+       * (custom demux, webm/ts backends) the frame is COPIED: `sm.data` may be a
+       * view on a buffer the demuxer reuses. */
       let dta = sm.data;
-      if (dta && dta.length) dta = dta.slice();
-      out.push({ pts: pts, dts: pts, dur: sm.dur / ts, key: !!sm.key, data: dta });
+      if (!owned && dta && dta.length) dta = dta.slice();
+      const f = { pts: pts, dts: pts, dur: sm.dur / ts, key: !!sm.key, data: dta };
+      if (sm.arena) f.arena = sm.arena;
+      out.push(f);
     }
+    /*@dev*/ __step("copy", __now() - __f0); const __b0 = __now(); /*@/dev*/
     const r = this._buf.append(out, {
       timestampOffset: this._tsOff,
       appendWindowStart: this._awS === undefined ? -Infinity : this._awS,
       appendWindowEnd: this._awE === undefined ? Infinity : this._awE
     });
+    /*@dev*/ __step("buf", __now() - __b0); /*@/dev*/
     if ((r.overlap || r.window) && this._bdDbg < 4) {
       this._bdDbg++;
       this._emit({ ev: "feed-drop", k: this._kind, add: r.added, ov: r.overlap, win: r.window });
@@ -660,6 +942,11 @@ const MAX_WAIT = 32 * 1048576;            // beyond this, an unknown box announc
  * only exists to stop an endless wait on an absurd size. */
 const MAX_WAIT_BIG = 128 * 1048576;
 const RESYNC_W = 1048576;                 // beyond this, a stream with no header is dropped
+/* Segment arenas (see _newArena): a buffer is pooled for reuse only up to this
+ * size (a 2160p60 segment is 10-30 MB) and at most this many are kept — the
+ * rest goes back to the JS heap. */
+const ARENA_MAX = 64 * 1048576;
+const ARENA_POOL = 2;
 /* How long a box of this header may still be incomplete and be waited for. */
 function waitFor(h) { return h && h.anc ? MAX_WAIT_BIG : MAX_WAIT; }
 

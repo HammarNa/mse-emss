@@ -982,6 +982,60 @@ section("29. 4K mdat announced 55 MB, 1.5 MB arrived: waited for (no resync), sa
   OPTS.demux.parseSegment = origPS;
 }
 
+/* ================= 29b. arena: a frame is a VIEW into the segment buffer =================
+ * TV 27/12 (2160p60 HDR): an append of 20 MB spent 164 ms of the renderer thread in
+ * Uint8Array.slice() per frame (90 fresh allocations). With a table from the moof
+ * (parseMoof) the segment is copied ONCE into an arena [moof][mdat] and the frames
+ * are views into it; the buffer goes back to the pool when the last frame leaves. */
+section("29b. arena (parseMoof): frames are views into one buffer, pooled when the last frame goes");
+{
+  video.currentTime = 0;
+  const msA = new MS();
+  const svA = msA.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const oA = new Promise((res) => msA.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(msA);
+  await oA;
+  await ap(svA, box('moov', VINIT));
+  await sleep(300);
+
+  /* the fake table: offsets from the segment start (moof), samples laid out after the 8-byte mdat header */
+  OPTS.demux.parseMoof = (moof) => {
+    const x = parseBox(moof), moofLen = moof.length;
+    let off = moofLen + 8;
+    const samples = x.obj.samples.map((s) => {
+      const n = s.n || 8;
+      const sm = { dts: s.dts, dur: s.dur, key: !!s.key, off: off, size: n };
+      off += n;
+      return sm;
+    });
+    return { samples };
+  };
+  const nA = appended.length;
+  const moofA = box('moof', { samples: [{ dts: 0, dur: 500, key: true, n: 100 }, { dts: 500, dur: 500, key: false, n: 100 }] });
+  const headA = new Uint8Array(8 + 120);              // mdat announced 200 payload bytes, 120 given
+  new DataView(headA.buffer).setUint32(0, 8 + 200);
+  headA.set([0x6d, 0x64, 0x61, 0x74], 4);
+  await ap(svA, moofA, headA);
+  await sleep(200);
+  const vA = appended.slice(nA).filter((p) => p.k === 'v');
+  check("arena: the first complete sample is fed while the mdat arrives", vA.length === 1 && Math.abs(vA[0].pts) < 1e-6, vA.map((p) => p.pts));
+  check("arena: open, filled with [moof][mdat received]", !!svA._ar && svA._ar.fill === moofA.length + 128, svA._ar && svA._ar.fill);
+  await ap(svA, new Uint8Array(80));                  // the missing payload
+  await sleep(200);
+  const vB = appended.slice(nA).filter((p) => p.k === 'v');
+  check("arena: the remainder is fed on completion (no duplicate)", vB.length === 2 && Math.abs(vB[1].pts - 0.5) < 1e-6, vB.map((p) => p.pts));
+  const fr = svA._buf.frames();
+  check("arena: closed, every frame is a view into the SAME buffer", svA._ar === null && fr.length === 2 &&
+        fr.every((f) => f.arena && f.data.buffer === fr[0].data.buffer),
+        fr.map((f) => [f.data.length, f.data.byteOffset]));
+  check("arena: the buffer is the segment (moof + mdat, not a per-frame copy)",
+        fr[0].data.buffer.byteLength === moofA.length + 208, fr[0].data.buffer.byteLength);
+  svA._buf.evictBefore(10);                           // played out: every frame leaves
+  check("arena: pooling the buffer when the last frame goes", svA._arenaPool.length === 1 && svA._buf.length === 0,
+        [svA._arenaPool.length, svA._buf.length]);
+  delete OPTS.demux.parseMoof;
+}
+
 /* ================= 30. bufdrop-all: a batch, not one duplicated frame =================
  * TV 26/12: `mse-bufdrop-all` fired 5 times in one minute of playback with at == to
  * — a single duplicated audio frame (overlap 1, added 0). The anomaly is meant for

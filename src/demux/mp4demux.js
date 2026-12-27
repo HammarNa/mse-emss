@@ -120,7 +120,7 @@ function moovInfo(b, moov) {
     for (const c of boxes(b, seOff + 8 + 78, seEnd)) {
       if (c.type === 'av1C' || c.type === 'avcC' || c.type === 'hvcC' ||
           c.type === 'hevC' || c.type === 'vpcC')
-        info.extradata = payload(b, c);
+        info.extradata = payload(b, c).slice();   // copy: the caller may drop the bytes
     }
     if (seType === 'hev1' || seType === 'hvc1')
       info.codecString = hevcCodecFromHvcC(info.extradata, 'hev1');   // hvc1 -> hev1 (EMSS)
@@ -235,13 +235,20 @@ export function segmentStartTime(head, i) {
 
 
 /* ---------- a segment (moof + mdat) -> samples ----------
+ * Two steps: `parseMoofSamples` reads the moof ONLY (sizes, times, keys and the
+ * offset of every sample from the start of the moof = the start of the segment);
+ * `parseSegment` adds the data views. The SourceBuffer uses the table for an
+ * mdat that is still arriving: one parse per moof, samples cut where they lie
+ * (TV 27/12: 2160p60 HDR, a 17 MB mdat appended in ~20 pieces — rebuilding and
+ * re-parsing the whole segment on every piece cost 2.6 cores of WebView).
+ *
  * `b` starts at the segment start (byte 0 = moof). Returns
- *   { baseTicks, samples:[{dts, dur, key, data}] }  (ticks in the timescale).
+ *   { baseTicks, samples:[{dts, dur, key, off, size}] }  (ticks in the timescale).
  * key: video = sample_flags without sample_is_non_sync (bit 16); audio = no
  * per-sample flags -> all key frames (EMSS doc: "usually all audio packets
  * are keyframes").
  */
-export function parseSegment(b) {
+export function parseMoofSamples(b) {
   const top = boxes(b, 0, b.length);
   const moof = find(b, top, 'moof');
   if (!moof) return { error: 'moof missing' };
@@ -291,12 +298,25 @@ export function parseSegment(b) {
     if (rFlags & 0x400) { flags = u32(b, q); q += 4; }
     if (rFlags & 0x800) { q += 4; }                       // composition offset (ignored)
     const key = hasFlags ? (flags & 0x00010000) === 0 : true;
-    /* `trunc`: the sample runs past the bytes given (mdat still arriving: the
-     * SourceBuffer feeds the complete prefix on every append, see _partialMdat). */
-    samples.push({ dts: ticks, dur, key, data: b.subarray(pos, pos + size), trunc: pos + size > b.length });
+    samples.push({ dts: ticks, dur, key, off: pos, size });
     pos += size; ticks += dur;
   }
   return { baseTicks, samples };
+}
+
+/* The data views of a table (`parseMoofSamples`) on the bytes `b`. `trunc`: the
+ * sample runs past the bytes given (mdat still arriving: the SourceBuffer feeds
+ * the complete prefix on every append, see _partialMdat). */
+export function parseSegment(b) {
+  const t = parseMoofSamples(b);
+  if (t.error) return { error: t.error };
+  const sm = t.samples, n = sm.length, samples = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = sm[i], end = s.off + s.size;
+    samples[i] = { dts: s.dts, dur: s.dur, key: s.key,
+                   data: b.subarray(s.off, end), trunc: end > b.length };
+  }
+  return { baseTicks: t.baseTicks, samples };
 }
 
 /* ---------- H.264: avcC + AVCC samples -> Annex-B ----------

@@ -37,7 +37,14 @@ export class EmssFrameBuffer {
     this._bytes = 0;
     this._refused = { overlap: 0, window: 0, dur: 0 };
     this._maxDur = 0;                    // largest stored frame duration (diagnostic)
+    /* optional (f) => void: called for EVERY frame that leaves the store (refused
+     * at append, removed, evicted, trimmed, cleared). The SourceBuffer uses it to
+     * release the segment buffer a frame's data points into (see _arena). */
+    this._onDrop = (typeof opts.onDrop === "function") ? opts.onDrop : null;
   }
+
+  _drop(f) { if (this._onDrop && f) this._onDrop(f); }
+  _dropAll(list) { for (let i = 0; i < list.length; i++) this._drop(list[i]); }
 
   get length() { return this._f.length; }
   get bytes() { return this._bytes; }
@@ -140,7 +147,7 @@ export class EmssFrameBuffer {
       let dur = src.dur > 0 ? src.dur : 0;
       if (dur > MAX_FRAME_DUR) { this._refused.dur++; out.dur = (out.dur || 0) + 1; dur = MAX_FRAME_DUR; }
       if (dur > this._maxDur) this._maxDur = dur;
-      if (pts < winS - EPS || pts >= winE - EPS) { out.window++; this._refused.window++; continue; }
+      if (pts < winS - EPS || pts >= winE - EPS) { out.window++; this._refused.window++; this._drop(src); continue; }
       const at = this._lowerBound(pts);
       const prev = at > 0 ? this._f[at - 1] : null;
       const next = at < this._f.length ? this._f[at] : null;
@@ -148,9 +155,11 @@ export class EmssFrameBuffer {
        * (a frame ends where the next starts: see _endAt) */
       if ((prev && this._endAt(at - 1) > pts + EPS) || (next && next.pts - pts < EPS)) {
         out.overlap++; this._refused.overlap++;
+        this._drop(src);
         continue;
       }
-      const f = { pts: pts, dts: src.dts + off, dur: dur, key: !!src.key, data: src.data || EMPTY };
+      const f = { pts: pts, dts: src.dts + off, dur: dur, key: !!src.key, data: src.data || EMPTY,
+                  arena: src.arena || null };
       this._f.splice(at, 0, f);
       this._bytes += f.data.length;
       out.added++;
@@ -168,7 +177,7 @@ export class EmssFrameBuffer {
     let removed = 0, bytes = 0;
     for (let i = 0; i < this._f.length; i++) {
       const f = this._f[i];
-      if (f.pts < e - EPS && this._endAt(i) > s + EPS) { removed++; bytes += f.data.length; }
+      if (f.pts < e - EPS && this._endAt(i) > s + EPS) { removed++; bytes += f.data.length; this._drop(f); }
       else keep.push(f);
     }
     if (removed) { this._f = keep; this._bytes -= bytes; }
@@ -181,7 +190,7 @@ export class EmssFrameBuffer {
     const cut = +t;
     if (!(cut > 0) || !this._f.length) return { removed: 0, bytes: 0 };
     let i = 0, bytes = 0;
-    while (i < this._f.length && this._endAt(i) <= cut) { bytes += this._f[i].data.length; i++; }
+    while (i < this._f.length && this._endAt(i) <= cut) { bytes += this._f[i].data.length; this._drop(this._f[i]); i++; }
     if (i) { this._f.splice(0, i); this._bytes -= bytes; }
     return { removed: i, bytes: bytes };
   }
@@ -197,14 +206,14 @@ export class EmssFrameBuffer {
     let removed = 0, bytes = 0;
     for (let i = 0; i < this._f.length; i++) {
       const f = this._f[i];
-      if (f.pts >= cut - EPS) { removed++; bytes += f.data.length; }
+      if (f.pts >= cut - EPS) { removed++; bytes += f.data.length; this._drop(f); }
       else keep.push(f);
     }
     if (removed) { this._f = keep; this._bytes -= bytes; }
     return { removed: removed, bytes: bytes };
   }
 
-  clear() { this._f = []; this._bytes = 0; }
+  clear() { this._dropAll(this._f); this._f = []; this._bytes = 0; }
 
   stats() {
     const r = this.ranges();

@@ -475,7 +475,9 @@ export class EmssTrackReader {
     let data = f.data;
     if (this._avc) data = avccToAnnexB(data, this._avc.nalLen, f.key ? this._avc.extra : null);
     try {
+      /*@dev*/ const __p0 = (typeof performance !== "undefined" && performance.now) ? performance.now() : 0; /*@/dev*/
       await this.platform.SideThreadElementaryMediaTrack.appendPacketAsync(this._trackId, pkt, data);
+      /*@dev*/ try { const A = globalThis.__mseMs; if (A && A.push) { A.push.ms += (performance.now() - __p0); A.push.n++; A.push.bytes += data.length || 0; } } catch (e2) {} /*@/dev*/
     } catch (e) {
       const m = errstr(e);
       const cls = classifyAppend(m);
