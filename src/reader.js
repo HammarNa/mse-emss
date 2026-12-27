@@ -545,10 +545,13 @@ export class EmssTrackReader {
       /* FULL: the platform is ahead of the clock. */
       const now = Date.now(), ct = +this.clock() || 0;
       if (ct > lastCt + 1e-3) {
+        /* The clock moves (the platform's window slides). When it had been still
+         * for at least the tolerance, the window starts afresh: lastProg must not
+         * carry that stillness over, or the drain gives up on the FIRST move after
+         * it — the clock has only just started moving again. */
+        const still = now - lastMove;
         lastCt = ct; lastMove = now; wait = 100;
-        /* the clock moves again after a pause: fresh tolerance to "nothing gets
-         * in" (lastProg would be stale, or the tolerance would never trip) */
-        if (paused) { lastProg = now; paused = false; }
+        if (paused || still > stall) { lastProg = now; paused = false; }
       } else if (now - lastMove > stall) paused = true;
       const moving = !paused;
       if (moving && now - lastProg > stall) { this._eosGap(f.pts, end); break; }
