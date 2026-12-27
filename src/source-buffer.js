@@ -48,7 +48,8 @@ function demuxOf(ms) {
 const READER_ANOM = {
   "append-full": 1, "append-stale": 1, "append-needs_key_frame": 1, "append-failed": 1,
   "append-error": 1, "pump-error": 1, "end-of-track-error": 1, "track-add-error": 1,
-  "validate-video-error": 1, "no-audio-track": 1, "full-stuck": 1, "seek-wait": 1
+  "validate-video-error": 1, "no-audio-track": 1, "full-stuck": 1, "seek-wait": 1,
+  "eos-gap": 1
 };
 export class MseEmssSourceBuffer extends Ev {
   constructor(ms, mime) {
@@ -463,6 +464,7 @@ export class MseEmssSourceBuffer extends Ev {
       clock: () => self._ms._clock(),
       log: (e) => { self._rlog(e); },
       maxFeedAhead: numOf(this._ms.opt, "maxFeedAhead"),
+      drainMaxMs: numOf(this._ms.opt, "drainMaxMs"),
       fps: numOf(this._ms.opt, "fps"),
       canNudge: true
     });
@@ -617,7 +619,9 @@ export class MseEmssSourceBuffer extends Ev {
     }
     if (this._reader) {
       try { await this._reader.endOfTrack(); } catch (e) {}
-      this._eot = !!this._reader._eot;
+      /* the drain can outlive the track (a seek, a destroy, a newer source):
+       * _reader is null by then — reading it threw in _end() (TV suite 27/12) */
+      this._eot = !!(this._reader && this._reader._eot);
     }
   }
 }

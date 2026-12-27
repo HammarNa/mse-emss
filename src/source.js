@@ -85,6 +85,10 @@ export class MseEmssSource extends Ev {
     this._anomC[kind] = (this._anomC[kind] | 0) + 1;
     const e = { ev: "anomaly", kind: kind, n: this._anomC[kind] };
     if (o) for (const k in o) {
+      /* an event of the reader copied here (`append-full`, `eos-gap`…) keeps its
+       * own `ev`/`kind`: without this the anomaly went out named like the event
+       * and the journal (dev probe: `e.ev === "anomaly"`) never saw it as one */
+      if (k === "ev" || k === "kind") continue;
       e[k] = (typeof o[k] === "number") ? Math.round(o[k] * 1000) / 1000 : o[k];
     }
     this._emit(e);
@@ -275,7 +279,12 @@ export class MseEmssSource extends Ev {
       const at = [];
       for (let i = 0; i < self._sbs.length; i++) {
         const st = self._sbs[i]._buf.stats();
-        at.push({ k: self._sbs[i]._kind, end: st.end === null ? null : r2(st.end) });
+        const rr = self._sbs[i]._reader;
+        /* nx = where the track really stopped (the cursor the platform got) :
+         * `end` alone is the buffer end and hid a drain that gave up (TV 27/12 :
+         * buffer to 290.02, cursor 208.78 -> 81 s of silence, `end` looked fine) */
+        at.push({ k: self._sbs[i]._kind, end: st.end === null ? null : r2(st.end),
+                  nx: rr && isFinite(rr._next) ? r2(rr._next) : null });
       }
       const v = self._videoOf();
       self._emit({ ev: "eos-at", b: at, dur: v && isFinite(v.duration) ? r2(v.duration) : null });

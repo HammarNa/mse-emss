@@ -13,6 +13,7 @@ export const DEFAULTS = {
   maxBufBytes: 150 * 1048576, // MSE §5.5.4 capacity per SourceBuffer; 0 = disabled
   keepAhead: 0,               // dev: trim ahead of ct (0 = never; a silent cut makes a hole)
   maxFeedAhead: 2.5,          // EMSS sink: at most ~2.5 s ahead of the clock (Kodi constant)
+  drainMaxMs: 8000,           // end of stream: tolerance to a frozen clock / to a clock that gets nothing in
   fps: 30,                    // frame rate used when a frame carries no duration
   tickMs: 50,                 // pump period (also driven by playbackpositionchanged)
   seekWaitMs: 2000,           // coord: give-up on a BACKWARD seek (page will not fill the hole)

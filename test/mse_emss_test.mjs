@@ -117,7 +117,8 @@ const EVMAP = {
   'append-stale': 'vec-stale', 'append-needs_key_frame': 'vec-needkey',
   'append-failed': 'vec-refused', 'append-error': 'vec-appenderr',
   'end-of-track': 'vec-eot', 'end-of-track-error': 'vec-eot-err',
-  'full-stuck': 'vec-full-stuck', 'seek-wait': 'vec-seekwait', 'no-audio-track': 'vec-no-audio'
+  'full-stuck': 'vec-full-stuck', 'seek-wait': 'vec-seekwait', 'no-audio-track': 'vec-no-audio',
+  'eos-gap': 'vec-eos-gap'
 };
 function mapEvent(e) {
   const o = {};
@@ -1120,6 +1121,132 @@ section("31. endOfStream with 5 s buffered ahead: everything is pushed before ap
   check("eos with nothing left: drained = 0, the frame was already pushed",
         eot33 && eot33.drained === 0 && evs('vec-eot').length === nEot33 + 1
         && ptsOf(appended.slice(nApp33), 'v').length === 1, eot33);
+}
+
+/* ================= 31b. the drain is paced by the clock, not by a duration =================
+ * TV 27/12: the page ends the stream while its buffer covers the duration, long
+ * before playback reaches the end (eos at ct 190 on a 290 s video). The platform
+ * takes audio only ~ct + 2.5 s, so a drain bounded by a fixed duration (8 s) pushed
+ * ~11 s and appendEndOfTrack froze the audio track there: 81 s of silence, on the
+ * 8 videos of the ring. The drain now lasts as long as the clock advances. */
+section("31b. FULL + clock still advancing past drainMaxMs: the drain waits and pushes the tail");
+{
+  video.currentTime = 0;
+  fullAhead = 2.5;
+  const ms34 = new MS();
+  const sv34 = ms34.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const o34 = new Promise((res) => ms34.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms34);
+  await o34;
+  await ap(sv34, box('moov', VINIT));
+  await sleep(300);
+  const seg20b = cat2(box('moof', { samples: Array.from({ length: 20 }, (_, i) =>
+    ({ dts: i * 250, dur: 250, key: i === 0, n: 16 })) }), box('mdat', {}));
+  const nApp34 = appended.length;
+  await ap(sv34, seg20b);
+  await sleep(200);
+  const r34 = sv34._reader;
+  r34.drainMaxMs = 400;                      // short tolerance: a fixed deadline would give up
+  const nEot34 = evs('vec-eot').length;
+  ms34.endOfStream();
+  await sleep(600);                          // > drainMaxMs, clock still at 0
+  const frozen = ptsOf(appended.slice(nApp34), 'v').length;
+  check("clock frozen: the drain waits (11 frames pushed, no end-of-track yet)",
+        frozen === 11 && evs('vec-eot').length === nEot34 && evs('vec-eos-gap').length === 0,
+        [frozen, evs('vec-eot').length - nEot34, evs('vec-eos-gap').length]);
+  /* the clock advances in small steps for ~1.6 s (> 4 x drainMaxMs, the old 8 s
+   * deadline scaled down): a frame gets in at every step, the drain must survive */
+  for (let i = 0; i < 16; i++) { video.currentTime += 0.125; await sleep(100); }
+  const mid34 = ptsOf(appended.slice(nApp34), 'v');
+  check("clock advancing past drainMaxMs: the drain is still there (frames up to 4.5, no end)",
+        mid34.length === 19 && Math.abs(mid34[mid34.length - 1] - 4.5) < 1e-6
+        && evs('vec-eot').length === nEot34 && evs('vec-eos-gap').length === 0,
+        [mid34.length, mid34[mid34.length - 1], evs('vec-eot').length - nEot34, evs('vec-eos-gap').length]);
+  video.currentTime = 4;
+  await sleep(400);
+  const end34 = ptsOf(appended.slice(nApp34), 'v');
+  const eot34 = evs('vec-eot').slice(-1)[0];
+  check("the last frame (4.75) is out, the track ends with drained = 9, no eos-gap",
+        end34.length === 20 && eot34 && eot34.drained === 9
+        && evs('vec-eot').length === nEot34 + 1 && evs('vec-eos-gap').length === 0, [end34.length, eot34]);
+  fullAhead = Infinity;
+}
+
+/* ================= 31c. clock frozen (paused) at eos: the track is NOT closed =================
+ * The drain waits while the clock stands still (pause): it only backs off. Closing
+ * the track on a paused eos is exactly the 27/12 freeze when the user resumes. */
+section("31c. FULL + clock frozen at eos: the drain waits, resumes with the clock");
+{
+  video.currentTime = 0;
+  fullAhead = 2.5;
+  const ms35 = new MS();
+  const sv35 = ms35.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const o35 = new Promise((res) => ms35.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms35);
+  await o35;
+  await ap(sv35, box('moov', VINIT));
+  await sleep(300);
+  const seg20c = cat2(box('moof', { samples: Array.from({ length: 20 }, (_, i) =>
+    ({ dts: i * 250, dur: 250, key: i === 0, n: 16 })) }), box('mdat', {}));
+  const nApp35 = appended.length;
+  await ap(sv35, seg20c);
+  await sleep(200);
+  sv35._reader.drainMaxMs = 300;
+  const nEot35 = evs('vec-eot').length;
+  ms35.endOfStream();
+  await sleep(1500);                         // 5 x drainMaxMs with the clock frozen
+  check("paused eos: no end-of-track, no eos-gap, the buffer is kept",
+        evs('vec-eot').length === nEot35 && evs('vec-eos-gap').length === 0
+        && ptsOf(appended.slice(nApp35), 'v').length === 11,
+        [evs('vec-eot').length - nEot35, evs('vec-eos-gap').length, ptsOf(appended.slice(nApp35), 'v').length]);
+  video.currentTime = 3;                     // the user resumes: the drain takes over again
+  await sleep(500);
+  const mid35 = ptsOf(appended.slice(nApp35), 'v');
+  check("resume: the drain pushes again (up to the last frame 4.75)",
+        mid35.length === 20 && Math.abs(mid35[mid35.length - 1] - 4.75) < 1e-6, mid35);
+  const eot35 = evs('vec-eot').slice(-1)[0];
+  check("resume: the track ends with drained = 9, no eos-gap",
+        eot35 && eot35.drained === 9 && evs('vec-eot').length === nEot35 + 1
+        && evs('vec-eos-gap').length === 0, eot35);
+  fullAhead = Infinity;
+}
+
+/* ================= 31d. the platform never takes anything again: give up + trace =================
+ * A drain that gives up must SAY how much of the tail was lost (it used to close
+ * the track silently: the journal only showed a generic mse-lag). */
+section("31d. FULL forever while the clock runs: the drain gives up and traces eos-gap");
+{
+  video.currentTime = 0;
+  fullAhead = -100;                          // the platform refuses everything
+  const ms36 = new MS();
+  const sv36 = ms36.addSourceBuffer('video/mp4; codecs="av01.0.13M.08"');
+  const o36 = new Promise((res) => ms36.addEventListener('sourceopen', () => res(true)));
+  URL.createObjectURL(ms36);
+  await o36;
+  await ap(sv36, box('moov', VINIT));
+  await sleep(300);
+  const seg20d = cat2(box('moof', { samples: Array.from({ length: 20 }, (_, i) =>
+    ({ dts: i * 250, dur: 250, key: i === 0, n: 16 })) }), box('mdat', {}));
+  const nApp36 = appended.length;
+  await ap(sv36, seg20d);
+  await sleep(200);
+  sv36._reader.drainMaxMs = 300;
+  const nEot36 = evs('vec-eot').length;
+  ms36.endOfStream();
+  for (let i = 0; i < 12; i++) { video.currentTime += 0.3; await sleep(100); }
+  const gap36 = evs('vec-eos-gap').slice(-1)[0];
+  const eot36 = evs('vec-eot').slice(-1)[0];
+  check("nothing gets in for drainMaxMs: the drain gives up, the track ends",
+        evs('vec-eot').length === nEot36 + 1 && eot36 && eot36.drained === 0, eot36);
+  check("eos-gap traced: k, cursor, buffer end and the missing tail in seconds",
+        !!gap36 && gap36.k === 'v' && gap36.nx === 0 && Math.abs(gap36.end - 5) < 0.02
+        && Math.abs(gap36.left - 5) < 0.02, gap36);
+  check("eos-gap counted as an anomaly (mse-eos-gap in the journal)",
+        evs('vec-anom').filter((a) => a.kind === 'eos-gap').length >= 1,
+        evs('vec-anom').slice(-3));
+  check("no frame was accepted", ptsOf(appended.slice(nApp36), 'v').length === 0,
+        ptsOf(appended.slice(nApp36), 'v').length);
+  fullAhead = Infinity;
 }
 
 /* ================= 32. seek 0.2 ms before the video key =================

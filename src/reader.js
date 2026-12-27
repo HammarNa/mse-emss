@@ -36,10 +36,18 @@ const MAX_KEY_BACK = 30;
  * without a façade (EmssPlayer alone), the reader takes the normal path
  * (key <= target). */
 const SEEK_WAIT_MS = 1000;
-/* End of stream: how long the drain may wait for the platform's FULL back-pressure
- * to release (it accepts ~maxFeedAhead ahead of the clock; the window slides as the
- * clock advances). Past that we end the track with what was pushed. */
+/* End of stream: how long the drain tolerates a clock that does not move (pause,
+ * stall) or a clock that moves without anything getting in (platform refusing for
+ * good) before it ends the track with what was pushed. It is NO LONGER a total
+ * duration (TV 27/12: YouTube calls endOfStream() as soon as ITS buffered range
+ * covers the duration — eos at ct 190 on a 290 s video; the platform only takes
+ * audio ~ct + 2.5 s, so a fixed 8 s deadline pushed 11 s and appendEndOfTrack
+ * froze the audio track at 208.78: 81 s of silence, on the 8 videos of the ring).
+ * DRAIN_CAP bounds the whole wait to (remaining x DRAIN_CAP + drainMaxMs);
+ * DRAIN_BACKOFF_MS is the retry period while the clock stands still. */
 const DRAIN_MAX_MS = 8000;
+const DRAIN_CAP = 1.6;
+const DRAIN_BACKOFF_MS = 1000;
 const DTS_EPS = 1e-6;
 const EMPTY = new Uint8Array(0);
 
@@ -504,28 +512,62 @@ export class EmssTrackReader {
   /* Everything still buffered goes to the platform, beyond maxFeedAhead too.
    * The page calls endOfStream() as soon as ITS buffered range reaches the
    * duration — often before the last seconds played (measured TV 26/12: eos at
-   * ct 312.4 on a 314.8 s video, 2.4 s left). Without this drain the frames past
-   * ct + maxFeedAhead were never pushed: appendEndOfTrack froze the track there
-   * and YouTube jumped to the next video with the tail missing.
-   * FULL back-pressure (the platform refuses beyond ~ct + maxFeedAhead) is retried
-   * while the clock advances; the drain gives up after drainMaxMs, on a lost
-   * session or when destroyed. Called by endOfTrack() (which already set _eot:
-   * the tick pump is stopped, nothing else pushes). Returns the frames pushed. */
+   * ct 312.4 on a 314.8 s video, 2.4 s left; TV 27/12: eos at ct 190 on a 290 s
+   * video). Without this drain the frames past ct + maxFeedAhead were never
+   * pushed: appendEndOfTrack froze the track there and YouTube jumped to the next
+   * video with the tail missing.
+   * The platform paces the sink (FULL beyond ~ct + maxFeedAhead, the window slides
+   * as the clock advances), so the drain is paced by the CLOCK, not by a duration:
+   * it waits as long as the clock moves, backs off while it stands still, and only
+   * gives up on a pending seek, a lost session, a destroy, a track revived by
+   * resume()/seek, a clock that runs without anything getting in for drainMaxMs,
+   * or the DRAIN_CAP ceiling. What it could not push is traced as `eos-gap` (the
+   * track is closed at the cursor and plays silent up to the end of the buffer).
+   * Called by endOfTrack() (which already set _eot: the tick pump is stopped,
+   * nothing else pushes). Returns the frames pushed. */
   async drainToEnd(maxMs) {
-    const until = Date.now() + (maxMs > 0 ? maxMs : this.drainMaxMs);
-    let n = 0;
+    const stall = maxMs > 0 ? maxMs : this.drainMaxMs;
+    const end = this.buffer ? this.buffer.end : NaN;     // last buffered pts (NaN: empty)
+    const ct0 = +this.clock() || 0;
+    const capMs = (isFinite(end) && end > ct0 ? end - ct0 : 60) * DRAIN_CAP * 1000 + stall;
+    const t0 = Date.now();
+    let lastCt = ct0, lastMove = t0, lastProg = t0;
+    let n = 0, wait = 100, paused = false;
     for (;;) {
       if (this._destroyed || this._trackId <= 0 || !this._isOpen) break;
       if (this._pendingSeek !== null) break;            // a seek will place the cursor
+      if (!this._eot) break;                            // resume()/seek revived the track
       const f = this._needKey ? this.buffer.keyAtOrAfter(this._next) : this.buffer.frameAtOrAfter(this._next);
       if (!f) break;                                    // the buffer is empty from _next on
       const r = await this._push(f);
-      if (r === "ok" || r === "skip") { n++; continue; }
+      if (r === "ok" || r === "skip") { n++; lastProg = Date.now(); wait = 100; continue; }
       if (r === "stop") break;                          // session lost
-      if (Date.now() >= until) break;                   // FULL: stop here, the tail is lost
-      await new Promise((res) => setTimeout(res, 100));
+      /* FULL: the platform is ahead of the clock. */
+      const now = Date.now(), ct = +this.clock() || 0;
+      if (ct > lastCt + 1e-3) {
+        lastCt = ct; lastMove = now; wait = 100;
+        /* the clock moves again after a pause: fresh tolerance to "nothing gets
+         * in" (lastProg would be stale, or the tolerance would never trip) */
+        if (paused) { lastProg = now; paused = false; }
+      } else if (now - lastMove > stall) paused = true;
+      const moving = !paused;
+      if (moving && now - lastProg > stall) { this._eosGap(f.pts, end); break; }
+      if (now - t0 >= capMs) { this._eosGap(f.pts, end); break; }
+      await new Promise((res) => setTimeout(res, wait));
+      if (wait < DRAIN_BACKOFF_MS) wait = Math.min(wait * 2, DRAIN_BACKOFF_MS);
     }
     return n;
+  }
+
+  /* End of stream with frames left: the track is closed at `nx` while the page
+   * appended up to `end` -> the tail plays silent. Traced once (anomaly + event),
+   * never a silent loss. */
+  _eosGap(nx, end) {
+    if (this._eosGapDone) return;
+    this._eosGapDone = true;
+    const left = isFinite(end) ? r2(end - nx) : null;
+    this.log({ ev: "eos-gap", k: this.kind, nx: r2(nx),
+               end: isFinite(end) ? r2(end) : null, left: left });
   }
 
   /* appendEndOfTrack* for this session. Sets _eot: nothing more is pushed until
@@ -539,6 +581,9 @@ export class EmssTrackReader {
     let drained = 0;
     try { drained = await this.drainToEnd(); } catch (e) {}
     if (this._destroyed) return;
+    /* A seek or a new append revived the track while the drain was waiting
+     * (resume() / _onSeek clear _eot): the stream is not ended any more. */
+    if (!this._eot) return;
     try {
       if (typeof ST.appendEndOfTrackAsync === "function") await ST.appendEndOfTrackAsync(this._trackId, this._session);
       else if (typeof ST.appendEndOfTrackSync === "function") ST.appendEndOfTrackSync(this._trackId, this._session);
@@ -568,6 +613,7 @@ export class EmssTrackReader {
     this._eot = false;
     this._awaitSeek = false;
     this._once = {};
+    this._eosGapDone = false;
   }
 
   destroy() {
