@@ -174,6 +174,7 @@ object is **live**: it is read at call time.
 | `maxBufBytes` | `150 * 1048576` | capacity per `SourceBuffer`; `0` disables the quota |
 | `keepAhead` | `0` | dev: trim ahead of `currentTime` (`0` = never) |
 | `maxFeedAhead` | `2.5` | EMSS sink: at most ~2.5 s ahead of the clock |
+| `drainMaxMs` | `8000` | end of stream: the drain gives up after this long without the clock moving, or with the clock moving and nothing getting in (it is no longer a total duration — see `eos-gap`) |
 | `fps` | `30` | frame rate used when a frame carries no duration |
 | `tickMs` | `50` | pump period (also driven by `playbackpositionchanged`) |
 | `seekWaitMs` | `2000` | coordinator: give up on a **backward** seek after this |
