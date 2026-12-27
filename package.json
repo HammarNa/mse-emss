@@ -1,6 +1,6 @@
 {
   "name": "mse-emss",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "4K HDR video in a Tizen WebView: Media Source Extensions implemented on top of the Samsung EMSS (tizentvwasm) hardware player.",
   "type": "module",
   "main": "src/index.js",

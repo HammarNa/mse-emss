@@ -4042,7 +4042,7 @@ const { MseEmssSourceBuffer } = __m["source-buffer.js"];
 const { isTypeSupported: typeSupported } = __m["capabilities.js"];
 const { DEFAULTS } = __m["options.js"];
 
-const version = "1.0.0";
+const version = "1.0.1";
 
 function isTypeSupported(mime, opt) {
   return typeSupported(mime, opt || globalOptions() || {});
