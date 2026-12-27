@@ -72,6 +72,17 @@ Measured on a Samsung S95B (2022, Tizen 6.5): **3840×2160**, `2160p60 HDR`.
 > OTube is the concrete example of what `mse-emss` makes possible: YouTube in
 > 4K HDR without ads, one widget, nothing else to install.
 
+## Release notes
+
+Each version has its notes in **`docs/release-notes/vX.Y.Z.md`**: a short summary
+of what changed, what was fixed and what was removed — not the commit bodies.
+The GitHub release of the tag is published from that file.
+
+So the commit messages are the material the notes are written from: they stay
+detailed and in English — subject `type(scope): what changes`, body with the
+context, the measurement (TV numbers, local dates as `TV 27/12`) and what was
+verified. Nothing sensitive in a commit (token, key, path, device serial).
+
 ## Requirements
 
 - A Samsung Tizen TV with `tizentvwasm` (EMSS).

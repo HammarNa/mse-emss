@@ -18,7 +18,7 @@ import { MseEmssSourceBuffer } from "./source-buffer.js";
 import { isTypeSupported as typeSupported } from "./capabilities.js";
 import { DEFAULTS } from "./options.js";
 
-export const version = "1.0.1";
+export const version = "1.1.0";
 
 export function isTypeSupported(mime, opt) {
   return typeSupported(mime, opt || globalOptions() || {});
