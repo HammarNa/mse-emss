@@ -51,6 +51,21 @@ events, `isTypeSupported`: [doc/mse-emss.md](doc/mse-emss.md).
 - **Bounded memory** — capacity per `SourceBuffer` with a synchronous
   `QuotaExceededError` (MSE §5.5.4).
 
+## Measured on a TV
+
+The TV's own stats for nerds — a Samsung S95B (2022, Tizen 6.5), playhead on 2160p60 HDR,
+recorded in [OTube](https://github.com/HammarNa/otube), the reference app below — same author:
+
+![YouTube stats for nerds on a Samsung S95B: viewport 3840x2160, current/optimal 3840x2160@60, codecs av01.0.13M.10.0.110.09.16.09.0 (AV1 10-bit) + opus, colour smpte2084 (PQ) / bt2020](docs/media/stats-4k-hdr-zoom.jpg)
+
+| Field | Value |
+|---|---|
+| Viewport / Frames | `3840x2160` |
+| Current / Optimal Res | `3840x2160@60 / 3840x2160@60` |
+| Codecs | `av01.0.13M.10.0.110.09.16.09.0 (701) / opus (251)` |
+| Color | `smpte2084 (PQ) / bt2020` |
+| Connection Speed | `47257 Kbps` |
+
 ## Proven in production: OTube
 
 [**OTube**](https://github.com/HammarNa/otube) is **YouTube without ads — in 4K
